@@ -25,6 +25,7 @@ struct ColorTags {
     int matrix = 2;     // AVColorSpace: 1 BT.709, 5 / 6 BT.601, 9 BT.2020 NCL
     int primaries = 2;  // AVColorPrimaries
     int transfer = 2;   // AVColorTransferCharacteristic
+    bool operator==(const ColorTags&) const = default;
 };
 
 // FFmpeg muxer + video encoder (NVENC by default) with audio stream copy. The container is chosen from the output

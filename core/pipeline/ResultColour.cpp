@@ -49,7 +49,7 @@ PassthroughColour PlanPassthroughColour(const VideoStreamInfo& info, const std::
     const ColorPlan plan = ResolveColor(info);
     RequireColour(plan, ColourUse::Passthrough, where);
     PassthroughColour pc;
-    pc.tags = plan.ResultTags();
+    pc.tags = plan.PassthroughTags();
     if (plan.legacy) return pc;  // SDR: written and checked as before
     const SourceColor& c = info.color;
     const VideoEncoder::ContainerColorCaps caps = VideoEncoder::ContainerColorCapsFor(output);
@@ -58,7 +58,7 @@ PassthroughColour PlanPassthroughColour(const VideoStreamInfo& info, const std::
         throw ColourUnsupported(ColourStop::NoContainerTags, c.cls,
                                 where + ": " + std::string(ClassWords(c.cls)) + " needs its colour tags, and " + container +
                                     " has no place for them: players would show it as SDR - write it as .mp4, .mov or .mkv");
-    pc.meta = plan.ResultMeta();
+    pc.meta = plan.PassthroughMeta();
     auto note = [&](std::string key, std::string level, std::string text) {
         pc.encodeNotes.push_back(PlanNote{std::move(key), std::move(level), "encode", std::move(text)});
     };

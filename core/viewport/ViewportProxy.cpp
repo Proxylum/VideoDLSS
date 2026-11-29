@@ -141,7 +141,7 @@ std::filesystem::path BuildProxy(const std::filesystem::path& video, const std::
     if (!dec.SeekToKeyframeBefore(0)) return fail("cannot seek to the first frame");
     ColorTags tags;
     if (const ColorPlan cp = ResolveColor(info); !cp.legacy) {  // TASK-0079: an HDR / wide-gamut source - the effective tags (the frame's HLG ...)
-        tags = cp.ResultTags();
+        tags = cp.PassthroughTags();
     } else {
         tags.range = info.colorRange;
         tags.matrix = info.colorSpace;

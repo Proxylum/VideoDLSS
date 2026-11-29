@@ -1388,7 +1388,7 @@ EncodeReport EncodePassToVideo(const std::filesystem::path& passDir, const std::
     eo.codec = encode.codec;
     eo.frameRate = fps.num > 0 ? fps : Rational{30, 1};
     eo.timeBase = Rational{eo.frameRate.den, eo.frameRate.num};
-    eo.color = color.ResultTags();
+    eo.color = color.EncodeTags();
     eo.metadata = encode.metadata;
     // no `b` given: the bitrate for this output (NVENC's own default is far too low for 4K)
     eo.codecOptions = EffectiveCodecOptions(encode.codec, encode.codecOptions, rw, rh, eo.frameRate.ToDouble());
