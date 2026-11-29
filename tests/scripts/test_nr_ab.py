@@ -785,6 +785,11 @@ class Helpers(unittest.TestCase):
         res, _calls = go(two, wide, wide)
         self.assertEqual(res["variants"]["a"]["edit"]["psnr_y"], 40.0)
         self.assertEqual(res["input_temporal"]["psnr_y"], 40.0)
+        # the input row's check reads a pass as compare does (SameDomain, FrameSource)
+        self.assertEqual(nr_ab.pass_domain(manifest(self.root / "plain", 0, 0)), {"colorspace": "srgb", "primaries": ""})
+        self.assertTrue(nr_ab.same_domain({"colorspace": "srgb", "primaries": ""}, {"colorspace": "srgb", "primaries": "bt709"}))
+        self.assertFalse(nr_ab.same_domain({"colorspace": "srgb", "primaries": ""}, {"colorspace": "srgb", "primaries": "bt2020"}))
+        self.assertFalse(nr_ab.same_domain({"colorspace": "pq", "primaries": "bt2020"}, wide))
 
     def test_masks_need_mask_passes(self):
         passes = self.root / "passes"
