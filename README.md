@@ -384,7 +384,9 @@ under a PQ `colr`). The viewport and the thumbnails still show an HDR source's c
 affected); the codes of an HDR (PQ, HLG), wide-gamut or log source they now read by the matrix of its tag (BT.2020; before by the
 frame height), as `info` does - where its codes are read (PQ / HLG under any primaries, P3 too, wide gamut, log). A source whose codes
 are not read - a matrix the reading has no Y'CbCr for, a Dolby Vision IPT base, RGB HDR, layers that disagree - is read as before:
-the codec parameters' matrix, else by the frame height.
+the codec parameters' matrix, else by the frame height; layers that disagree are told by the first frame, which the viewport takes
+from the source's probe, while a recent project's thumbnail reads by the codec parameters alone for now (SDR frame headers under a
+PQ `colr`: BT.2020).
 Passthrough keeps its effective tags - the matrix BT.2020 kept, an unspecified matrix / primaries of PQ / HLG, wide gamut and a log
 curve written as BT.2020 and a missing transfer of wide gamut as BT.709 (MP4 / MOV write `colr` only with all three) - and a PQ / HLG
 source's mastering display, light level

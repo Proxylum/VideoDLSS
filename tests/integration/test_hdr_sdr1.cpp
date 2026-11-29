@@ -1963,6 +1963,13 @@ TEST_CASE("compare measures codes: PQ against its exported codes agree, against 
     const auto [self, selfJ] = compare(p, p, "self");  // one video: one domain
     CHECK_THAT(self.out, !ContainsSubstring(warning));
     CHECK(domains(selfJ, "pq", "bt2020", "pq", "bt2020", true));
+    // HLG (review r7 of TC-2): its codes are named hlg and weighed by BT.709 as well
+    const auto hlg = PqFfv1(dir, "hlg.mkv", {}, Tags(9, 9, 18));
+    REQUIRE(RunAll({"export", "-i", hlg.string(), "-o", (dir / "hlg").string()}, dir / "hlg.log").code == 0);
+    const auto [hlgPair, hj] = compare(hlg.string(), (dir / "hlg").string(), "hlg_pair");
+    CHECK_THAT(hlgPair.out, !ContainsSubstring(warning));
+    CHECK_THAT(hlgPair.out, ContainsSubstring("luma:        Y weighs the hlg codes by BT.709 (0.2126, 0.7152, 0.0722)"));
+    CHECK(domains(hj, "hlg", "bt2020", "hlg", "bt2020", true));
     // an SDR video against SDR BT.709 from HDR: one domain (unsaid primaries against bt709), no word of PQ
     const auto sdrClip = WriteClip(dir / "sdr.mkv", Small("ffv1", "yuv420p10le"));
     const auto [sdrPair, pj] = compare(sdrClip.string(), (dir / "sdr").string(), "sdr_pair");
