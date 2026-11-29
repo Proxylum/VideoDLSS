@@ -140,7 +140,7 @@ void ApplyYUp(PassReader& r, bool yUp) {
 int CmdInfo(const std::string& input, bool warp) {
     VideoDecoder dec(input);
     const auto& i = dec.Info();
-    const ColorInfo ci = ResolveColor(i).View();  // TASK-0079: the SDR reading - info works on any source
+    const ColorInfo ci = ResolveColor(i).View();  // TASK-0079: never throws - info works on any source; TC-2: off the legacy path the matrix by its tag
     std::printf("file:        %s\n", input.c_str());
     std::printf("video:       %s %ux%u %s (%s, %s range)\n", i.codecName.c_str(), i.width, i.height, i.pixelFormat.c_str(),
                 std::string(ToString(ci.matrix)).c_str(), std::string(ToString(ci.range)).c_str());
@@ -155,10 +155,16 @@ int CmdInfo(const std::string& input, bool warp) {
         std::printf("samples:     %d-bit %s, decoded as %s (%s)\n", i.bitDepth, i.chroma.c_str(), i.decoded.Name().c_str(), i.decoded.Describe().c_str());
     std::printf("decode:      %s\n", DescribeDecode(decode).c_str());
     for (const std::string& line : ColourInfoLines(i.color)) std::printf("%s\n", line.c_str());  // TASK-0078: HDR, Dolby Vision, notes
-    {  // TASK-0079: what this version does with that colour
+    {  // TASK-0079, TC-2 (TASK-0082): what this version does with that colour - nothing said for SDR, read as before
         const ColorPlan cp = ResolveColor(i);
-        if (cp.process == ColourStop::NotYet) std::printf("processing:  not yet - %s\n", cp.why.c_str());
-        else if (cp.process != ColourStop::None) std::printf("processing:  not supported - %s\n", cp.why.c_str());  // a matrix, or every mode
+        if (cp.FromHdr())
+            std::printf("processing:  SDR BT.709 from %s (BT.2390 EETF, peak 1000 nits, white 203 nits; tagged bt709, range kept) - passthrough "
+                        "(no stages) keeps the HDR\n",
+                        std::string(ClassWords(cp.cls)).c_str());
+        else if (!cp.legacy && cp.process == ColourStop::None)  // wide gamut, log
+            std::printf("processing:  the codes as they are, under the source's tags (no conversion)\n");
+        else if (cp.process == ColourStop::OtherGamut) std::printf("processing:  not yet - %s\n", cp.why.c_str());  // with HDR results
+        else if (cp.process != ColourStop::None) std::printf("processing:  not supported - %s\n", cp.why.c_str());  // a matrix, layers, every mode
         if (cp.all == ColourStop::None && i.color.Hdr() && !i.color.hdr.Empty())
             std::printf("hdr note:    the HDR10 records go to the container only when passed through (FFmpeg 7.1.1's NVENC writes no SEI)\n");
     }

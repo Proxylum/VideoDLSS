@@ -1058,7 +1058,8 @@ TEST_CASE("dlssvid info of a PQ video exits 0, says HDR10 records go to the cont
     const auto info = RunAll({"info", pq.string()}, dir / "info.log");
     INFO(info.out);
     CHECK(info.code == 0);
-    CHECK_THAT(info.out, ContainsSubstring("processing:  not yet - processing of HDR PQ"));
+    CHECK_THAT(info.out, ContainsSubstring("processing:  SDR BT.709 from HDR PQ (BT.2390 EETF, peak 1000 nits, white 203 nits; tagged bt709, range kept) - "
+                                           "passthrough (no stages) keeps the HDR"));
     const auto compare = RunAll({"compare", "--ref", pq.string(), "--test", pq.string(), "--frames", "2"}, dir / "compare.log");
     {
         INFO(compare.out);
@@ -1080,14 +1081,14 @@ TEST_CASE("dlssvid info of a PQ video exits 0, says HDR10 records go to the cont
     CHECK_THAT(rgb.out, ContainsSubstring("processing:  not supported - the RGB matrix on a Y'CbCr stream"));
     CHECK_THAT(rgb.out, !ContainsSubstring("hdr note:"));
     const auto bare = RunAll({"info", PqFfv1(dir, "bare.mkv").string()}, dir / "bare.log");
-    CHECK_THAT(bare.out, ContainsSubstring("processing:  not yet"));
+    CHECK_THAT(bare.out, ContainsSubstring("processing:  SDR BT.709 from HDR PQ"));
     CHECK_THAT(bare.out, !ContainsSubstring("hdr note:"));
     ClipHdr stale;
     stale.mastering = Mastering1000();
     stale.light = Cll{1000, 400};
     const auto wide = RunAll({"info", PqFfv1(dir, "wide.mkv", stale, Tags(9, 9, 14)).string()}, dir / "wide.log");
     INFO(wide.out);
-    CHECK_THAT(wide.out, ContainsSubstring("processing:  not yet"));
+    CHECK_THAT(wide.out, ContainsSubstring("processing:  the codes as they are, under the source's tags (no conversion)"));
     CHECK_THAT(wide.out, !ContainsSubstring("hdr note:"));
 }
 
@@ -1191,7 +1192,7 @@ TEST_CASE("ProRes MOV with PQ colr and SDR frame headers is stopped for processi
         PlanProcess(o);
         FAIL("not stopped");
     } catch (const ColourUnsupported& e) {
-        CHECK(e.kind == ColourStop::NotYet);
+        CHECK(e.kind == ColourStop::LayersDiffer);
         CHECK_THAT(std::string(e.what()), ContainsSubstring("the source's layers disagree"));
     }
     const ProcessResult r = RunProcess(Passthrough(in, dir / "pt.mov", "prores_ks"));

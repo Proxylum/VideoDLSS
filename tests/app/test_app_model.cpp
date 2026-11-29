@@ -11063,7 +11063,7 @@ TEST_CASE("Source card colour row is hidden for SDR and names HLG with Dolby Vis
           QString::fromUtf8("HDR HLG · BT.2020 · Dolby Vision 8.4 (будет снят)"));
     CHECK_FALSE(hidden);
     CHECK(tip.contains(QString::fromUtf8("Dolby Vision 8.4 снимается при любой записи")));
-    CHECK(tip.contains(QString::fromUtf8("Обработка HDR — в следующей версии; без стадий («только кодирование») ролик пишется как есть, с HDR")));
+    CHECK(tip.contains(QString::fromUtf8("Обработка: SDR BT.709 из HDR (BT.2390, пик 1000 нит, белый 203 нит); без стадий — как есть, с HDR")));
     CHECK(tip.contains(QString::fromUtf8("кривая arib-std-b67 (поток)")));
 
     ClipHdr pq;
@@ -11115,11 +11115,15 @@ TEST_CASE("Colour row texts: what cannot be read right, HDR10 only of BT.2020, n
     CHECK(tip.contains(QString::fromUtf8("Матрица ICtCp (BT.2100) читается как BT.709 / BT.601")));
     CHECK(tip.contains(QString::fromUtf8("Обработка этой матрицы не поддерживается; без стадий («только кодирование») ролик пишется как есть, с HDR")));
     CHECK_FALSE(tip.contains(QString::fromUtf8("в следующей версии")));
-    // a log curve: «ролика с лог-кривой», its own short text, no HDR promised
+    // another gamut (PQ under Display P3, TC-2): its processing comes with HDR results, passthrough keeps its HDR
+    const SourceColor p3 = of(RawTags{9, 12, 16, 1, 0});
+    CHECK(ColourStopText(ColourStop::OtherGamut, p3)
+              .startsWith(QString::fromUtf8("HDR (PQ) с охватом Display P3: перевод в SDR умеет только BT.2020 и BT.709 — обработка появится вместе с "
+                                            "HDR-результатом")));
+    CHECK(ColourStopText(ColourStop::OtherGamut, p3).endsWith(QString::fromUtf8("как есть, с HDR")));
+    CHECK(ColourStopShortText(ColourStop::OtherGamut, p3) == QString::fromUtf8("обработка HDR с охватом Display P3 — в следующей версии"));
+    // a log curve: «ролик с лог-кривой»
     const SourceColor log = of(RawTags{9, 9, 8, 1, 0});
-    CHECK(ColourStopText(ColourStop::NotYet, log).startsWith(QString::fromUtf8("Обработка ролика с лог-кривой появится в следующей версии")));
-    CHECK(ColourStopText(ColourStop::NotYet, log).endsWith(QString::fromUtf8("как есть, с его тегами цвета")));
-    CHECK(ColourStopShortText(ColourStop::NotYet, log) == QString::fromUtf8("обработка лог-кривой — в следующей версии"));
     CHECK(ColourStopText(ColourStop::NoContainerTags, log)
               .startsWith(QString::fromUtf8("Этот контейнер не хранит теги цвета: ролик с лог-кривой пишется только в .mp4, .mov или .mkv")));
     CHECK(ColourStopText(ColourStop::NoContainerTags, of(RawTags{9, 1, 1, 1, 0})).contains(QString::fromUtf8("ролик SDR с матрицей BT.2020 пишется")));
@@ -11131,8 +11135,9 @@ TEST_CASE("Colour row texts: what cannot be read right, HDR10 only of BT.2020, n
         in.first = f;
     });
     REQUIRE(split.Note("source.layers_differ"));
-    CHECK(ColourStopText(ColourStop::NotYet, split)
-              .startsWith(QString::fromUtf8("Слои ролика размечены по-разному (первый кадр: SDR; параметры кодека: HDR (PQ)): обработка такого ролика")));
+    CHECK(ColourStopText(ColourStop::LayersDiffer, split)
+              .startsWith(QString::fromUtf8("Слои ролика размечены по-разному (первый кадр: SDR; параметры кодека: HDR (PQ)): обработка такого ролика не "
+                                            "поддерживается")));
     // the matrix stop: not supported, no later version; RGB HDR in both forms; an IPT base named by its record
     const SourceColor ictcpColour = of(RawTags{14, 9, 16, 1, 0});
     CHECK(ColourStopText(ColourStop::Matrix, ictcpColour).startsWith(QString::fromUtf8("Матрица ICtCp (BT.2100): обработка не поддерживается.")));
@@ -11331,7 +11336,7 @@ TEST_CASE("A stopped HDR source gives a Russian plan error and turns off Process
     model.setStageEnabled("upscale", true);
     model.setStageParams("upscale", {{"backend", "bicubic"}});
     model.refreshPlan();
-    CHECK(model.colourStop() == ColourStop::NotYet);
+    CHECK(model.colourStop() == ColourStop::None);  // TC-2: PQ processes
     CHECK(model.colourStopSaid());
     CHECK(model.planError().startsWith(QString::fromUtf8("Обработка ролика HDR (PQ) появится в следующей версии")));
     CHECK(model.planError().contains(QString::fromUtf8("«Обработать» без стадий («только кодирование») запишет ролик как есть, с HDR")));
@@ -11365,7 +11370,7 @@ TEST_CASE("An HDR source with every stage off can be passed through but no stage
     for (const char* s : {"depth", "flow", "nr", "fg", "scenes", "upscale"}) model.setStageEnabled(s, false);
     model.refreshPlan();
     CHECK(model.planError().isEmpty());
-    CHECK(model.colourStop() == ColourStop::NotYet);  // the stop stands with a clean plan
+    CHECK(model.colourStop() == ColourStop::None);  // TC-2: PQ processes
     CHECK_FALSE(model.colourStopSaid());
     const QStringList notes = model.planNotes();
     CHECK(notes.contains(QString::fromUtf8("Матрица или охват не указаны — принят BT.2020")));
@@ -11417,7 +11422,7 @@ TEST_CASE("A wide gamut SDR source is stopped in its own words: no HDR promised,
     model.setStageEnabled("upscale", true);
     model.setStageParams("upscale", {{"backend", "bicubic"}});
     model.refreshPlan();
-    CHECK(model.colourStop() == ColourStop::NotYet);
+    CHECK(model.colourStop() == ColourStop::None);  // TC-2: wide gamut processes as its codes
     CHECK(model.planError().startsWith(QString::fromUtf8("Обработка ролика BT.2020 SDR появится в следующей версии")));
     CHECK(model.planError().contains(QString::fromUtf8("запишет ролик как есть, с его тегами цвета")));
     CHECK_FALSE(model.planError().contains(QString::fromUtf8("HDR")));
@@ -11428,7 +11433,7 @@ TEST_CASE("A wide gamut SDR source is stopped in its own words: no HDR promised,
     model.refreshPlan();
     CHECK_FALSE(model.colourStopSaid());  // the plan clean again: the said stop cleared, the stop itself stands
     CHECK(model.colourStopSaidKind() == ColourStop::None);
-    CHECK(model.colourStop() == ColourStop::NotYet);
+    CHECK(model.colourStop() == ColourStop::None);
     CHECK(model.planError().isEmpty());
     ProjectPanel panel(model, queue);
     panel.refresh();
@@ -11439,7 +11444,7 @@ TEST_CASE("A wide gamut SDR source is stopped in its own words: no HDR promised,
     CHECK(model.planNotes().contains(QString::fromUtf8("Неуказанные теги цвета записываются по классу источника: матрица bt2020nc, охват bt2020, кривая bt709")));
     QString tip;
     SourceColourText(model.sourceInfo().color, &tip);
-    CHECK(tip.contains(QString::fromUtf8("Обработка широкого охвата — в следующей версии; без стадий («только кодирование») ролик пишется как есть, с его тегами цвета")));
+    CHECK(tip.contains(QString::fromUtf8("Обработка: коды как есть, под тегами источника")));
 }
 
 TEST_CASE("The encode card names the reason a plan was refused: a container without colour tags, a Dolby Vision IPT base", "[app][hdr]") {

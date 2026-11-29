@@ -1,9 +1,11 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -353,8 +355,14 @@ ColorTags FrozenColorTagsFor(const ColorInfo& ci, const VideoStreamInfo& info) {
     return t;
 }
 
-bool Same(const ColorInfo& a, const ColorInfo& b) { return a.matrix == b.matrix && a.range == b.range; }
-bool Same(const ColorTags& a, const ColorTags& b) { return a.range == b.range && a.matrix == b.matrix && a.primaries == b.primaries && a.transfer == b.transfer; }
+// TC-2 (tc-plan 2.1), written apart from ColorPlan.cpp: the Y'CbCr matrix a source off the legacy path is read with - its tag (M'):
+// 2 (unsaid) and 9 BT.2020, 1 BT.709, 5 / 6 BT.601; any other has none here.
+std::optional<ColorMatrix> MatrixByTag(int matrix) {
+    if (matrix == 2 || matrix == 9) return ColorMatrix::Bt2020;
+    if (matrix == 1) return ColorMatrix::Bt709;
+    if (matrix == 5 || matrix == 6) return ColorMatrix::Bt601;
+    return std::nullopt;
+}
 
 }  // namespace
 
@@ -382,14 +390,18 @@ TEST_CASE("BT.2020 matrix: pure red at 10 bits limited is Y 294, Cb 387, Cr 960 
     CHECK(ResultColorTags(c2020, i).matrix == 9);
 }
 
-// TA moved every consumer onto ResolveColor without changing what any of them reads; TB-2 (TASK-0079) stops every other source. For
-// every tag the stream can carry, both ranges and both sides of the 720-line rule: a source on the legacy path has each role
-// ColorInfoFromStream and the result tags the old ones; any other has its processing roles throw, its viewport / measure roles still
-// the SDR reading, and the tags WrittenTags gives.
-TEST_CASE("ResolveColor keeps legacy cells as before, stops every other cell and mixed signalling, refuses passthrough for IPT and RGB",
+// TA moved every consumer onto ResolveColor without changing what any of them reads; TB-2 (TASK-0079) stopped every other source; TC-2
+// (TASK-0082) processes PQ / HLG as SDR from HDR and wide gamut / log as their codes (tc-plan 2.1). For every tag the stream can carry,
+// both ranges and both sides of the 720-line rule: a source on the legacy path has each role ColorInfoFromStream with no conversion, the
+// result tags the old ones and no colour token; any other has the roles, tags, pass colours and tokens of its class - the matrix by its
+// tag, not by the height, the primaries and the range as the effective tags say them (WithoutReserved: 0, 3 and unnamed values unsaid) -
+// or its stop, the very one ProcessStopOf gives the source card. ColorInfo is compared whole: a role that converts where it should not
+// (or does not where it should) differs in convert / curve / gamut, not in the matrix.
+TEST_CASE("ResolveColor: legacy as before, PQ and HLG read SDR from HDR, wide and log codes, stops for other gamut matrices and mixed signalling",
           "[convert][color][hdr][regression]") {
     VideoStreamInfo i;
-    int checked = 0, wrong = 0, legacy = 0, stopped = 0;
+    int checked = 0, wrong = 0, legacy = 0, fromHdr2020 = 0, fromHdr709 = 0, codes = 0, byTag = 0;
+    std::array<int, 7> stopped{};  // by ColourStop
     auto stops = [](auto&& role) {
         try {
             role();
@@ -413,25 +425,81 @@ TEST_CASE("ResolveColor keeps legacy cells as before, stops every other cell and
                         ColourLayers in;
                         in.stream = in.container = RawTags{m, p, t, range, 0};
                         i.color = SourceColorOf(in, "420", "hevc");
+                        const SourceColor& c = i.color;
+                        const RawTags& e = c.effective;
                         const ColorInfo sdr = ColorInfoFromStream(i);
                         const ColorPlan plan = ResolveColor(i);
-                        bool ok = plan.legacy == i.color.legacyPath && Same(plan.View(), sdr) && Same(plan.MeasureDecode(), sdr);
-                        if (i.color.legacyPath) {
+                        bool ok = plan.legacy == c.legacyPath && plan.cls == c.cls && ProcessStopOf(c) == plan.process &&
+                                  plan.PassthroughMeta().Empty();  // no HDR records in this grid
+                        if (c.legacyPath) {
                             ++legacy;
-                            ok = ok && plan.process == ColourStop::None && plan.all == ColourStop::None && Same(plan.Colour(), sdr) &&
-                                 Same(plan.Guide(), sdr) && Same(plan.ResultEncode(), sdr) && Same(plan.ResultTags(), FrozenColorTagsFor(sdr, i)) &&
-                                 plan.ResultMeta().Empty();
+                            const ColorTags frozen = FrozenColorTagsFor(sdr, i);
+                            ok = ok && plan.process == ColourStop::None && plan.all == ColourStop::None && plan.codes == ColourStop::None &&
+                                 sdr.convert == Convert::None && plan.Colour() == sdr && plan.Guide() == sdr && plan.View() == sdr &&
+                                 plan.MeasureDecode() == sdr && plan.Codes() == sdr && plan.ResultEncode() == sdr && plan.EncodeTags() == frozen &&
+                                 plan.PassthroughTags() == frozen && plan.ColourPass() == PassColour{"srgb", ""} &&
+                                 plan.CodesPass() == PassColour{"srgb", ""} && plan.ColourToken().empty() && plan.GuideToken().empty() &&
+                                 !plan.FromHdr() && plan.why.empty();
                         } else {
-                            ++stopped;
                             const bool ipt = m == 15, rgb = m == 0 && (t == 16 || t == 18 || p == 9);
                             const ColourStop all = ipt ? ColourStop::DolbyVisionIpt : rgb ? ColourStop::RgbHdr : ColourStop::None;
-                            const ColourStop process = all != ColourStop::None ? all : (m == 10 || m == 14) ? ColourStop::Matrix : ColourStop::NotYet;
-                            ok = ok && plan.all == all && plan.process == process && !plan.why.empty() &&
-                                 stops([&] { (void)plan.Colour(); }) && stops([&] { (void)plan.Guide(); }) && stops([&] { (void)plan.ResultEncode(); }) &&
-                                 Same(plan.ResultTags(), WrittenTags(i.color));
+                            const std::optional<ColorMatrix> matrix = MatrixByTag(e.matrix);
+                            const int primaries = e.primaries == 2 ? 9 : e.primaries;
+                            const ColorRange r = e.range == 2 ? ColorRange::Full : ColorRange::Limited;
+                            ColourStop process = all;
+                            if (process == ColourStop::None) {
+                                if (m == 10 || m == 14) process = ColourStop::Matrix;  // BT.2020 CL, ICtCp (TB-2)
+                                else if (c.cls == SourceClass::Legacy) process = ColourStop::LayersDiffer;  // not in this grid: below
+                                else if (!matrix) process = ColourStop::Matrix;  // D5: fcc, smpte240m, ycgco ... - no Y'CbCr of theirs here
+                                else if (c.Hdr() && primaries != 1 && primaries != 9) process = ColourStop::OtherGamut;  // P3, BT.601 ...
+                            }
+                            const ColourStop codesStop = all != ColourStop::None ? all
+                                                         : process == ColourStop::Matrix || process == ColourStop::LayersDiffer ? process
+                                                                                                                                  : ColourStop::None;
+                            ok = ok && plan.all == all && plan.process == process && plan.codes == codesStop &&
+                                 plan.PassthroughTags() == WrittenTags(c);
+                            if (codesStop != ColourStop::None) {  // nothing reads its codes: the viewport, info and compare keep the SDR reading
+                                ok = ok && plan.View() == sdr && plan.MeasureDecode() == sdr && stops([&] { (void)plan.Codes(); });
+                            } else {
+                                const ColorInfo byTagInfo{*matrix, r};
+                                const char* domain = c.cls == SourceClass::Pq    ? "pq"
+                                                     : c.cls == SourceClass::Hlg ? "hlg"
+                                                     : c.cls == SourceClass::Log ? "log"
+                                                                                 : "srgb";
+                                ok = ok && plan.View() == byTagInfo && plan.MeasureDecode() == byTagInfo && plan.Codes() == byTagInfo &&
+                                     plan.CodesPass() == PassColour{domain, PrimariesName(primaries)};
+                                if (byTagInfo.matrix != sdr.matrix) ++byTag;  // the height's rule would have read another matrix
+                            }
+                            if (process != ColourStop::None) {
+                                ++stopped[static_cast<size_t>(process)];
+                                ok = ok && !plan.why.empty() && !ToString(process).empty() && stops([&] { (void)plan.Colour(); }) &&
+                                     stops([&] { (void)plan.Guide(); }) && stops([&] { (void)plan.ResultEncode(); }) &&
+                                     stops([&] { (void)plan.EncodeTags(); }) && plan.ColourToken().empty() && plan.GuideToken().empty() &&
+                                     !plan.FromHdr();
+                            } else if (c.Hdr()) {  // SDR BT.709 from HDR: the matrix by the tag, then sdr1 (BT.709 primaries skip the gamut step)
+                                if (primaries == 1) ++fromHdr709;
+                                else ++fromHdr2020;
+                                const ColorInfo toSdr{*matrix, r, Convert::HdrToSdr1, c.cls == SourceClass::Pq ? Curve::Pq : Curve::Hlg,
+                                                      primaries == 1 ? Gamut::Bt709 : Gamut::Bt2020};
+                                const std::string domain = c.cls == SourceClass::Pq ? "pq.sdr1" : "hlg.sdr1";
+                                ok = ok && plan.Colour() == toSdr && plan.Guide() == toSdr &&
+                                     plan.ResultEncode() == ColorInfo{ColorMatrix::Bt709, r} &&
+                                     plan.EncodeTags() == ColorTags{r == ColorRange::Full ? 2 : 1, 1, 1, 1} &&
+                                     plan.ColourPass() == PassColour{"srgb", "bt709"} && plan.ColourToken() == "c." + domain &&
+                                     plan.GuideToken() == "g." + domain && plan.FromHdr() && plan.why.empty();
+                            } else {  // wide gamut, log: the codes under the source's tags, no conversion anywhere
+                                ++codes;
+                                const ColorInfo byTagInfo{*matrix, r};
+                                const std::string domain = c.cls == SourceClass::Log ? "log" : "2020";
+                                ok = ok && plan.Colour() == byTagInfo && plan.Guide() == byTagInfo && plan.ResultEncode() == byTagInfo &&
+                                     plan.EncodeTags() == WrittenTags(c) && plan.ColourPass() == plan.CodesPass() &&
+                                     plan.ColourToken() == "c." + domain && plan.GuideToken() == "g." + domain && !plan.FromHdr() &&
+                                     plan.why.empty();
+                            }
                         }
                         if (!ok && ++wrong <= 5) {
-                            INFO("height " << h << " range " << range << " matrix " << m << " primaries " << p << " trc " << t);
+                            INFO("height " << h << " range " << range << " matrix " << m << " primaries " << p << " trc " << t << " class "
+                                           << ToString(c.cls) << " stop " << ToString(plan.process));
                             CHECK(ok);
                         }
                         ++checked;
@@ -439,8 +507,22 @@ TEST_CASE("ResolveColor keeps legacy cells as before, stops every other cell and
     CHECK(wrong == 0);
     CHECK(checked == 2 * 3 * 19 * 19 * 19);
     CHECK(legacy > 0);
-    CHECK(stopped > 0);
-    // mixed signalling: SDR frames over PQ codec parameters (a ProRes colr) - stopped, not read as SDR
+    CHECK(fromHdr2020 > 0);
+    CHECK(fromHdr709 > 0);
+    CHECK(codes > 0);
+    CHECK(byTag > 0);  // 9 / 2 at 576 and at 1080 lines: BT.2020, not the height's BT.601 / BT.709
+    for (const ColourStop s : {ColourStop::Matrix, ColourStop::DolbyVisionIpt, ColourStop::RgbHdr, ColourStop::OtherGamut}) {
+        INFO(ToString(s));
+        CHECK(stopped[static_cast<size_t>(s)] > 0);
+    }
+    CHECK(stopped[static_cast<size_t>(ColourStop::LayersDiffer)] == 0);  // one class in every layer here
+    // every kind of stop has its own name (a switch without the kind's case would say "")
+    std::vector<std::string_view> names;
+    for (const ColourStop s : {ColourStop::None, ColourStop::Matrix, ColourStop::DolbyVisionIpt, ColourStop::RgbHdr, ColourStop::NoContainerTags,
+                               ColourStop::OtherGamut, ColourStop::LayersDiffer})
+        names.push_back(ToString(s));
+    CHECK(names == std::vector<std::string_view>{"", "matrix", "dolby vision ipt", "rgb hdr", "no container tags", "other gamut", "layers differ"});
+    // mixed signalling: SDR frames over PQ codec parameters (a ProRes colr) - stopped as layers that disagree, its codes too; not read as SDR
     ColourLayers mixed;
     mixed.stream = mixed.container = RawTags{9, 9, 16, 1, 0};
     mixed.containerRecords.mdcv = Mdcv{};  // a stale colr's records: not written with the frames' SDR tags
@@ -453,14 +535,39 @@ TEST_CASE("ResolveColor keeps legacy cells as before, stops every other cell and
     mixed.first = frame;
     i.color = SourceColorOf(mixed, "422", "prores");
     REQUIRE(i.color.cls == SourceClass::Legacy);
+    REQUIRE_FALSE(i.color.legacyPath);
     REQUIRE(i.color.hdr.cll);
     const ColorPlan m = ResolveColor(i);
-    CHECK(m.process == ColourStop::NotYet);
+    CHECK(ProcessStopOf(i.color) == ColourStop::LayersDiffer);
+    CHECK(m.process == ColourStop::LayersDiffer);
+    CHECK(m.codes == ColourStop::LayersDiffer);
+    CHECK(m.all == ColourStop::None);
     CHECK(m.why.find("layers disagree") != std::string::npos);
-    CHECK(m.ResultTags().transfer == 1);  // the frames' tags as they are
-    CHECK(m.ResultMeta().Empty());
+    CHECK(m.why.find("its processing is not supported") != std::string::npos);
+    CHECK(m.View() == ColorInfoFromStream(i));
+    CHECK(m.PassthroughTags().transfer == 1);  // the frames' tags as they are
+    CHECK(m.PassthroughMeta().Empty());
+    CHECK(m.ColourToken().empty());
     CHECK_THROWS_AS(RequireColour(m, ColourUse::Process, "process"), ColourUnsupported);
+    CHECK_THROWS_AS(RequireColour(m, ColourUse::Codes, "export"), ColourUnsupported);
     CHECK_NOTHROW(RequireColour(m, ColourUse::Passthrough, "process"));
+    // HLG of a ProRes frame header over colr 9/9/14 (the codec parameters say wide gamut): one source of the effective class, not layers
+    // that disagree - processed as HLG
+    ColourLayers hlg;
+    hlg.stream = hlg.container = RawTags{9, 9, 14, 1, 0};
+    FirstLookColor header;
+    header.how = FirstLook::Decode;
+    header.tags = RawTags{9, 9, 18, 1, 0};
+    hlg.first = header;
+    i.color = SourceColorOf(hlg, "422", "prores");
+    REQUIRE(i.color.cls == SourceClass::Hlg);
+    REQUIRE(i.color.rawCls == SourceClass::Wide);
+    const ColorPlan h = ResolveColor(i);
+    CHECK(ProcessStopOf(i.color) == ColourStop::None);
+    CHECK(h.process == ColourStop::None);
+    CHECK(h.codes == ColourStop::None);
+    CHECK(h.Colour() == ColorInfo{ColorMatrix::Bt2020, ColorRange::Limited, Convert::HdrToSdr1, Curve::Hlg, Gamut::Bt2020});
+    CHECK(h.ColourToken() == "c.hlg.sdr1");
     // an IPT base: refused in every mode, with its kind
     ColourLayers ipt;
     DoviConf p5;
@@ -474,6 +581,75 @@ TEST_CASE("ResolveColor keeps legacy cells as before, stops every other cell and
         CHECK(e.kind == ColourStop::DolbyVisionIpt);
         CHECK(std::string(e.what()).rfind("process --passthrough: a.mkv: a Dolby Vision IPT base layer", 0) == 0);
     }
+}
+
+// TC-2 (TASK-0082): what a processed result is tagged and what its colour passes hold, by domain, as literal values. SDR from HDR is
+// tagged BT.709 with the source's range whatever the source said, its passes srgb / bt709, its codes pq / hlg under the primaries; wide
+// gamut and log keep the tags passthrough writes (WrittenTags: the unsaid ones filled), their passes srgb / log under the primaries; the
+// tokens name the domain; an SDR source has none of it.
+TEST_CASE("Result passthrough and pass colour of each domain", "[convert][color][hdr]") {
+    auto plan = [](const RawTags& tags) {
+        VideoStreamInfo i;
+        i.width = 1920;
+        i.height = i.codedHeight = 1080;
+        i.colorSpace = tags.matrix;
+        i.colorPrimaries = tags.primaries;
+        i.colorTrc = tags.trc;
+        i.colorRange = tags.range;
+        ColourLayers in;
+        in.stream = in.container = tags;
+        i.color = SourceColorOf(in, "420", "hevc");
+        return ResolveColor(i);
+    };
+    const ColorPlan pq = plan(RawTags{9, 9, 16, 1, 0});
+    CHECK(pq.EncodeTags() == ColorTags{1, 1, 1, 1});  // range, matrix, primaries, transfer: not the source's
+    CHECK(pq.PassthroughTags() == ColorTags{1, 9, 9, 16});
+    CHECK(pq.ResultEncode() == ColorInfo{ColorMatrix::Bt709, ColorRange::Limited});
+    CHECK(pq.ColourPass() == PassColour{"srgb", "bt709"});
+    CHECK(pq.CodesPass() == PassColour{"pq", "bt2020"});
+    CHECK(pq.ColourToken() == "c.pq.sdr1");
+    CHECK(pq.GuideToken() == "g.pq.sdr1");
+    CHECK(pq.FromHdr());
+    const ColorPlan pqFull = plan(RawTags{2, 2, 16, 2, 0});  // no matrix nor primaries said, full range
+    CHECK(pqFull.EncodeTags() == ColorTags{2, 1, 1, 1});
+    CHECK(pqFull.PassthroughTags() == ColorTags{2, 9, 9, 16});
+    CHECK(pqFull.ResultEncode() == ColorInfo{ColorMatrix::Bt709, ColorRange::Full});
+    CHECK(pqFull.Colour() == ColorInfo{ColorMatrix::Bt2020, ColorRange::Full, Convert::HdrToSdr1, Curve::Pq, Gamut::Bt2020});
+    const ColorPlan hlg709 = plan(RawTags{1, 1, 18, 1, 0});  // HLG under BT.709 primaries: no gamut step
+    CHECK(hlg709.Colour() == ColorInfo{ColorMatrix::Bt709, ColorRange::Limited, Convert::HdrToSdr1, Curve::Hlg, Gamut::Bt709});
+    CHECK(hlg709.EncodeTags() == ColorTags{1, 1, 1, 1});
+    CHECK(hlg709.PassthroughTags() == ColorTags{1, 1, 1, 18});
+    CHECK(hlg709.ColourPass() == PassColour{"srgb", "bt709"});
+    CHECK(hlg709.CodesPass() == PassColour{"hlg", "bt709"});
+    CHECK(hlg709.ColourToken() == "c.hlg.sdr1");
+    const ColorPlan wide = plan(RawTags{9, 9, 2, 1, 0});  // BT.2020 without a curve: BT.709's written
+    CHECK(wide.EncodeTags() == ColorTags{1, 9, 9, 1});
+    CHECK(wide.PassthroughTags() == ColorTags{1, 9, 9, 1});
+    CHECK(wide.Colour() == ColorInfo{ColorMatrix::Bt2020, ColorRange::Limited});
+    CHECK(wide.ResultEncode() == ColorInfo{ColorMatrix::Bt2020, ColorRange::Limited});
+    CHECK(wide.ColourPass() == PassColour{"srgb", "bt2020"});
+    CHECK(wide.CodesPass() == PassColour{"srgb", "bt2020"});
+    CHECK(wide.ColourToken() == "c.2020");
+    CHECK(wide.GuideToken() == "g.2020");
+    CHECK_FALSE(wide.FromHdr());
+    const ColorPlan log = plan(RawTags{2, 9, 9, 2, 0});  // a log curve, the matrix unsaid, full range
+    CHECK(log.EncodeTags() == ColorTags{2, 9, 9, 9});
+    CHECK(log.PassthroughTags() == ColorTags{2, 9, 9, 9});
+    CHECK(log.ResultEncode() == ColorInfo{ColorMatrix::Bt2020, ColorRange::Full});
+    CHECK(log.ColourPass() == PassColour{"log", "bt2020"});
+    CHECK(log.CodesPass() == PassColour{"log", "bt2020"});
+    CHECK(log.ColourToken() == "c.log");
+    CHECK(log.GuideToken() == "g.log");
+    CHECK_FALSE(log.FromHdr());
+    const ColorPlan sdr = plan(RawTags{1, 1, 1, 1, 0});
+    CHECK(sdr.legacy);
+    CHECK(sdr.EncodeTags() == ColorTags{1, 1, 1, 1});
+    CHECK(sdr.PassthroughTags() == ColorTags{1, 1, 1, 1});
+    CHECK(sdr.ColourPass() == PassColour{"srgb", ""});
+    CHECK(sdr.CodesPass() == PassColour{"srgb", ""});
+    CHECK(sdr.ColourToken().empty());
+    CHECK(sdr.GuideToken().empty());
+    CHECK_FALSE(sdr.FromHdr());
 }
 
 // The guides (depth, flow), FG, export, compare and the thumbnails convert with YuvToRgb; in bands of rows it must give the very same
