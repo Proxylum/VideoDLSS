@@ -381,7 +381,8 @@ the colour the source reads as, without a stop. Still refused before anything is
 GUI's «Обработать · только кодирование», every stage off) writes it as it is: PQ / HLG under other primaries (P3: with HDR results, a
 later version), a matrix the reading has no Y'CbCr for (ICtCp / BT.2020 CL, YCgCo …), a file whose layers disagree (SDR frame headers
 under a PQ `colr`). The viewport and the thumbnails still show an HDR source's codes without the transfer (the files are not
-affected); a wide-gamut or log source they read by the matrix of its tag (BT.2020; before by the frame height), as `info` does.
+affected); the codes of an HDR (PQ, HLG), wide-gamut or log source they now read by the matrix of its tag (BT.2020; before by the
+frame height), as `info` does.
 Passthrough keeps its effective tags - the matrix BT.2020 kept, an unspecified matrix / primaries of PQ / HLG, wide gamut and a log
 curve written as BT.2020 and a missing transfer of wide gamut as BT.709 (MP4 / MOV write `colr` only with all three) - and a PQ / HLG
 source's mastering display, light level

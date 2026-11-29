@@ -181,7 +181,7 @@ void UpscaleStage::Setup(uint32_t w, uint32_t h) {
         eo.codec = options_.videoCodec;
         eo.frameRate = options_.fps.num > 0 ? options_.fps : Rational{30, 1};
         eo.sar = options_.sar;  // the grid, shown in its proportions (TASK-0073)
-        eo.color = options_.videoTags;  // TC-2: SDR from HDR tagged bt709 - an SDR source's preview untagged, as before
+        eo.color = options_.videoTags;  // TC-2: the result's tags (SDR from HDR bt709, wide gamut / log the source's); an SDR source's preview untagged
         encoder_ = std::make_unique<VideoEncoder>(options_.videoOut, FrameDesc{t.width, t.height, PixelFormat::Yuv420p}, eo);
         encoder_->Open();
     }

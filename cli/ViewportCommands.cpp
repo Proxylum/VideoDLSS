@@ -247,6 +247,9 @@ int CmdRender(const ViewportCommands::RenderArgs& a) {
     if (a.proxy != "auto" && a.proxy != "off" && a.proxy != "build") Throw("render: --proxy must be auto | off | build");
     if (a.bench > 0 && a.benchMode != "all" && a.benchMode != "cold" && a.benchMode != "warm" && a.benchMode != "random")
         Throw("render: --bench-mode must be all | cold | warm | random");
+    // TC-2 (review r4): the source's first look taken before its sources are set, as the GUI does (FrameStore::ProbeSourceLook) - the
+    // viewport reads a mixed-signalling source (and its proxy) by its first frame, as info says, whatever --proxy is
+    FrameStore::ProbeSourceLook(project.sourceVideo);
     if (a.proxy == "build") BuildMissingProxies(project, {"source", "result"}, false);
     const bool useProxies = a.proxy != "off";
     D3D12Device device({a.warp, false});

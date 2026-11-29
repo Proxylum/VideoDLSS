@@ -367,6 +367,61 @@ TEST_CASE("upscale, nr and fg --video of a PQ clip: tags 1/1/1, red by BT.709", 
     }
 }
 
+// Review r4 of TC-2: a colour stage's preview of wide gamut (9/9/1) or a log curve (9/9/9) is the result's codes under its tags - tagged
+// as the result would be (WrittenTags: the source's, limited range), put back to Y'CbCr by BT.2020 as they were read (a flat frame keeps
+// its codes, at 8 bits within a code) - and its pass holds the colour of the reading (srgb / log, BT.2020) under its colour token. Untagged,
+// players would read BT.2020 codes as SDR BT.709 / BT.601.
+TEST_CASE("upscale, nr and fg --video of wide gamut and log: the source's tags, its codes by BT.2020", "[integration][hdr][sdr1][cli]") {
+    const auto dir = Dir("previews_codes");
+    struct Clip {
+        const char* name;
+        RawTags tags;
+        const char* colorspace;
+        const char* label;
+    };
+    const YuvCodes codes{600, 400, 700};
+    struct Cmd {
+        const char* stage;
+        std::vector<std::string> extra;
+        const char* pass;
+        uint32_t scale;
+    };
+    const std::vector<Cmd> cmds = {{"upscale", {"--backend", "bicubic"}, "color_sr", 2},
+                                   {"nr", {"--backend", "stub", "--intensity", "0"}, "color_nr", 1},
+                                   {"fg", {"--backend", "blend", "--multiplier", "2"}, "color_fg", 1}};
+    for (const Clip& k : {Clip{"wide", Tags(9, 9, 1), "srgb", "yuv420p10+c.2020"}, Clip{"log", Tags(9, 9, 9), "log", "yuv420p10+c.log"}}) {
+        INFO(k.name);
+        ClipSpec spec = Small();
+        spec.color = k.tags;
+        const auto clip = WriteFlatClip(dir / (std::string(k.name) + ".mkv"), spec, FlatPicture{codes, {}});
+        for (const Cmd& c : cmds) {
+            INFO(c.stage);
+            const std::string name = std::string(k.name) + "_" + c.stage;
+            const auto passes = dir / (name + "_passes");
+            const auto video = dir / (name + ".mkv");
+            std::vector<std::string> args{c.stage, "-i", clip.string(), "-o", passes.string(), "--warp", "--video", video.string(), "--codec", "ffv1"};
+            args.insert(args.end(), c.extra.begin(), c.extra.end());
+            const CliRun r = RunAll(args, dir / (name + ".log"));
+            INFO(r.out);
+            REQUIRE(r.code == 0);
+            const std::vector<RawTags> tags = FrameColors(video);
+            REQUIRE(tags.size() == 1);
+            CHECK(tags[0] == Tags(k.tags.matrix, k.tags.primaries, k.tags.trc, 1));
+            for (const int64_t frame : {0, 1}) {
+                INFO("frame " << frame);
+                const YuvSample s = SampleAt(video, frame, 32 * c.scale, 24 * c.scale);
+                CHECK(s.bitDepth == 8);
+                INFO("codes " << s.codes);
+                CHECK(Near(s.codes, YuvCodes{At(codes.y, 8), At(codes.cb, 8), At(codes.cr, 8)}, 1));  // 150 / 100 / 175
+            }
+            const Manifest m = Manifest::Load(passes / c.pass);
+            CHECK(m.colorspace == k.colorspace);
+            CHECK(m.primaries == "bt2020");
+            CHECK(m.sourceFormat == k.label);
+        }
+    }
+}
+
 // Review r2 of TC-2: a colour stage's preview is written by a result's container rule (RequirePreviewContainer) - wide gamut and log codes
 // into a container without colour tags (AVI with FFV1, which writes none either) refused in the result's words before any file (no
 // preview, no pass); SDR from HDR written there with the warning of the matrix its players take; an SDR source's preview as before.
@@ -405,8 +460,7 @@ TEST_CASE("A stage preview of wide gamut or log into AVI is refused before any f
             r.cli = RunAll(args, dir / (name + ".log"));
             return r;
         };
-        std::vector<std::pair<std::filesystem::path, std::string>> refused = {{wide, "wide gamut SDR"}};
-        if (std::string(c.stage) == "upscale") refused.emplace_back(logCurve, "log curve");
+        const std::vector<std::pair<std::filesystem::path, std::string>> refused = {{wide, "wide gamut SDR"}, {logCurve, "log curve"}};
         for (const auto& [clip, words] : refused) {
             INFO(clip.filename().string());
             const Run r = run(clip);
@@ -974,6 +1028,47 @@ TEST_CASE("Wide 9/9/1 and log 9/9/9 are processed as codes under their tags", "[
         const YuvSample back = SampleAt(o.output, 2, 64, 48);
         INFO("back " << back.codes);
         CHECK(Near(back.codes, codes, 1));
+    }
+}
+
+// Review r4 of TC-2: wide gamut (9/9/1) and a log curve (9/9/9) through upscale, NR and FG - every colour pass holds the colour of the
+// source's reading as color_sr does (srgb / log, BT.2020) under its colour token: FG reads color_nr and the encode color_fg only in that
+// colour (a color_nr or color_fg written srgb of a log source would be refused at every run); the result published under the tags its
+// passthrough would have (WrittenTags).
+TEST_CASE("Wide 9/9/1 and log 9/9/9 through NR and FG: every colour pass of the reading's colour, the result under its tags",
+          "[integration][hdr][sdr1][process]") {
+    const auto dir = Dir("codes_nr_fg");
+    struct Case {
+        const char* name;
+        RawTags tags;
+        const char* colorspace;
+        const char* label;
+    };
+    for (const Case& c : {Case{"wide", Tags(9, 9, 1), "srgb", "yuv420p10+c.2020"}, Case{"log", Tags(9, 9, 9), "log", "yuv420p10+c.log"}}) {
+        INFO(c.name);
+        ClipSpec spec = Small();
+        spec.color = c.tags;
+        const auto clip = WriteFlatClip(dir / (std::string(c.name) + ".mkv"), spec, FlatPicture{{600, 400, 700}, {}});
+        ProcessOptions o = OnlyStages(clip, dir / (std::string(c.name) + "_passes"), {"upscale", "nr", "fg"});
+        for (const char* p : {"nr.backend=stub", "fg.backend=blend", "fg.multiplier=2"}) ApplyParamSpec(o.stages, p);
+        o.settingsNote = false;
+        ProcessResult r;
+        REQUIRE_NOTHROW(r = RunProcess(o));
+        for (const char* name : {"upscale", "nr", "fg"}) {
+            INFO(name << ": " << Report(r, name).reason);
+            CHECK(Report(r, name).status == "ran");
+        }
+        for (const char* pass : {"color_sr", "color_nr", "color_fg"}) {
+            INFO(pass);
+            const Manifest m = Manifest::Load(o.passesRoot / pass);
+            CHECK(m.colorspace == c.colorspace);
+            CHECK(m.primaries == "bt2020");
+            CHECK(m.sourceFormat == c.label);
+        }
+        CHECK(r.finalPass == o.passesRoot / "color_fg");
+        CHECK(r.framesOut == 7);  // 4 frames, FG x2: none generated after the last
+        REQUIRE(std::filesystem::exists(o.output));
+        CHECK(FrameColors(o.output)[0] == Tags(c.tags.matrix, c.tags.primaries, c.tags.trc, 1));
     }
 }
 

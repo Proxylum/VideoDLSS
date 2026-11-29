@@ -226,9 +226,9 @@ public:
         // FirstLookCached). Off for a reader that needs no colour - the result check, the thumbnails.
         bool colorProbe = true;
         // TASK-0082 (review r2 of TC-2): with colorProbe off, the look already cached for the file (FirstLookIfCached) is taken - a reader
-        // of frames whose colour is a probe's (the viewport: AppModel::reloadSources probes the source before it sets the sources) reads
-        // the source as that probe did (a mixed signalling source: its first frame's class, not the codec parameters'), never decoding a
-        // frame for it. No class observer.
+        // of frames whose colour is a probe's (the viewport: FrameStore::ProbeSourceLook before the sources are set - the GUI's
+        // AppModel::reloadSources, `dlssvid render`) reads the source as that probe did (a mixed signalling source: its first frame's
+        // class, not the codec parameters'), never decoding a frame for it. No class observer.
         bool colorFromCache = false;
     };
     static Options Probe() {

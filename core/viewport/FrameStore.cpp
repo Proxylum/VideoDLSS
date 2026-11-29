@@ -239,12 +239,21 @@ bool SaidOnce(const std::string& what) {
 }
 }  // namespace
 
+void FrameStore::ProbeSourceLook(const std::filesystem::path& file) {
+    std::error_code ec;
+    if (file.empty() || !std::filesystem::exists(file, ec)) return;
+    try {
+        const VideoDecoder look(file, VideoDecoder::Probe());
+    } catch (const std::exception&) {  // the reader that needs it says why (the plan's probe, VideoSource)
+    }
+}
+
 std::optional<ViewportSource> FrameStore::VideoSource(const std::string& name, const std::filesystem::path& file) {
     if (file.empty() || !std::filesystem::exists(file)) return std::nullopt;
     try {
         VideoDecoder::Options options = VideoDecoder::Probe();
-        // TASK-0078: no look of its own (frames for the viewport); TC-2 review r2: the look AppModel's probe cached is taken (r3:
-        // AppModel::reloadSources probes the source before it sets the sources; none cached: the tags alone) - the viewport reads the
+        // TASK-0078: no look of its own (frames for the viewport); TC-2 review r2: the look a probe cached is taken (ProbeSourceLook, before
+        // the sources are set: AppModel::reloadSources (r3) and `dlssvid render` (r4); none cached: the tags alone) - the viewport reads the
         // source as info and the card do (View(): a mixed-signalling source by its first frame, not by its codec parameters)
         options.colorProbe = false;
         options.colorFromCache = true;

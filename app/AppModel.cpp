@@ -401,16 +401,12 @@ bool AppModel::removeControlMask(QString* error) {
 void AppModel::reloadSources() {
     // TC-2 review r3: the viewport reads the source's colour by the first look a probe cached (FrameStore::VideoSource looks at no frame
     // itself), and the first probe of a file just opened - refreshPlan's, below - comes after the sources are set: the source is probed
-    // first, so a mixed-signalling source is shown (and its proxy read) by its first frame from the first open on, as info and the card
-    // say. Its look is cached: refreshPlan's probe decodes nothing again (a look at a file written in the 2 s before it is not taken from
-    // the cache - FirstLookIfCached: the viewport reads such a file by its tags until its sources are set again).
+    // first (FrameStore::ProbeSourceLook, as `dlssvid render` does), so a mixed-signalling source is shown (and its proxy read) by its first
+    // frame from the first open on, as info and the card say. Its look is cached: refreshPlan's probe decodes nothing again (a look at a
+    // file written in the 2 s before it is not taken from the cache - FirstLookIfCached: the viewport reads such a file by its tags until
+    // its sources are set again); a file that does not open: the plan's own probe says why.
     // A source a run encodes into (TASK-0070) is let go: the viewport does not show it
-    if (std::error_code ec; hasProject() && !isReleased(project_.sourceVideo) && std::filesystem::exists(project_.sourceVideo, ec)) {
-        try {
-            const VideoDecoder look(project_.sourceVideo, VideoDecoder::Probe());
-        } catch (const std::exception&) {  // the plan's own probe says why
-        }
-    }
+    if (hasProject() && !isReleased(project_.sourceVideo)) FrameStore::ProbeSourceLook(project_.sourceVideo);
     store_->SetSources(viewportSources(controlMaskBusy_));
     heardRefusal_.clear();  // TASK-0076: the new sources' refusals are heard (the file may have been written again)
     if (!controlMaskBusy_) controlMask_ = ReadControlMaskState(project_.passesRoot);  // while importing it stays «Importing»
