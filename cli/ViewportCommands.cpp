@@ -248,8 +248,11 @@ int CmdRender(const ViewportCommands::RenderArgs& a) {
     if (a.bench > 0 && a.benchMode != "all" && a.benchMode != "cold" && a.benchMode != "warm" && a.benchMode != "random")
         Throw("render: --bench-mode must be all | cold | warm | random");
     // TC-2 (review r4): the source's first look taken before its sources are set, as the GUI does (FrameStore::ProbeSourceLook) - the
-    // viewport reads a mixed-signalling source (and its proxy) by its first frame, as info says, whatever --proxy is
+    // viewport reads a mixed-signalling source (and its proxy) by its first frame, as info says, whatever --proxy is. Review r10: the
+    // result's too - VideoSource takes a cached look for every video, and --proxy build's proxy check probes the result on its own: without
+    // this the result would read by its look or by its tags by --proxy and the cache's history
     FrameStore::ProbeSourceLook(project.sourceVideo);
+    FrameStore::ProbeSourceLook(project.resultVideo);
     if (a.proxy == "build") BuildMissingProxies(project, {"source", "result"}, false);
     const bool useProxies = a.proxy != "off";
     D3D12Device device({a.warp, false});

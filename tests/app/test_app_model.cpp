@@ -11654,6 +11654,34 @@ TEST_CASE("AppModel: the viewport reads a mixed-signalling source as its probe d
     }
 }
 
+// TC-2 review r10: the result video too - reloadSources probes it before the sources are set, as the source (FrameStore::VideoSource takes
+// a cached look for every video: unprobed, the result read by its tags, or by whatever look another reader had cached). A mixed-signalling
+// result (I24's clip) beside an SDR source is shown by its probe's View(), not through the BT.2020 matrix of its tags
+TEST_CASE("AppModel: the viewport reads a mixed-signalling result as its probe does", "[app][hdr][regression]") {
+    App();
+    const auto d = Dir("hdr_viewport_result_look");
+    ClipSpec s = Small("prores_ks", "yuv422p10le", 2);
+    s.color = Tags(9, 9, 16);
+    s.frameColor = [](int64_t) { return Tags(1, 1, 1); };
+    const auto result = WriteClip(d / "mixed_result.mov", s);
+    std::filesystem::last_write_time(result, std::filesystem::file_time_type::clock::now() - std::chrono::minutes(60));  // settled
+    REQUIRE_FALSE(FirstLookIfCached(result, FirstLook::Decode));  // nothing in this process has looked at it
+    const auto source = PqClip(d, "sdr.mkv", RawTags{1, 1, 1, 1, 0});
+    Project p = Project::Create(source, d / "passes");
+    p.resultVideo = result;
+    p.Save(d / "result.dlssvid.json");
+    AppModel model(true);
+    model.openProject(Q(d / "result.dlssvid.json"));
+    const ViewportSource* shownSource = model.store().FindSource("result");
+    REQUIRE(shownSource);
+    REQUIRE(shownSource->hasColor);
+    const ColorInfo shown = shownSource->color;
+    const ColorPlan plan = ResolveColor(VideoDecoder(result, VideoDecoder::Probe()).Info());
+    REQUIRE(plan.codes == ColourStop::LayersDiffer);
+    CHECK(shown == plan.View());
+    CHECK(shown.matrix != ColorMatrix::Bt2020);
+}
+
 // TASK-0082 (A6): wide gamut SDR processes as its codes under its tags - no stop, no SDR from HDR, the tooltip says it; into a container
 // without colour tags it is refused before any stage, and the cards say the output's refusal (the said kind - not the source's stop)
 TEST_CASE("A wide-gamut source processes as codes with its tooltip", "[app][hdr]") {

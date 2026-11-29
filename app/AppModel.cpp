@@ -405,8 +405,11 @@ void AppModel::reloadSources() {
     // frame from the first open on, as info and the card say. Its look is cached: refreshPlan's probe decodes nothing again (a look at a
     // file written in the 2 s before it is not taken from the cache - FirstLookIfCached: the viewport reads such a file by its tags until
     // its sources are set again); a file that does not open: the plan's own probe says why.
-    // A source a run encodes into (TASK-0070) is let go: the viewport does not show it
+    // Review r10: the result video likewise (VideoSource takes a cached look for every video: unprobed, the result would read by its tags
+    // or by a look some other reader happened to cache - another project's source, a proxy check); one that does not open: nothing.
+    // A video a run encodes into (TASK-0070) is let go: the viewport does not show it
     if (hasProject() && !isReleased(project_.sourceVideo)) FrameStore::ProbeSourceLook(project_.sourceVideo);
+    if (hasProject() && !isReleased(project_.resultVideo)) FrameStore::ProbeSourceLook(project_.resultVideo);
     store_->SetSources(viewportSources(controlMaskBusy_));
     heardRefusal_.clear();  // TASK-0076: the new sources' refusals are heard (the file may have been written again)
     if (!controlMaskBusy_) controlMask_ = ReadControlMaskState(project_.passesRoot);  // while importing it stays «Importing»

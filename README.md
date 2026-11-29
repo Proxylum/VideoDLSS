@@ -385,8 +385,8 @@ affected); the codes of an HDR (PQ, HLG), wide-gamut or log source they now read
 frame height), as `info` does - where its codes are read (PQ / HLG under any primaries, P3 too, wide gamut, log). A source whose codes
 are not read - a matrix the reading has no Y'CbCr for, a Dolby Vision IPT base, RGB HDR, layers that disagree - is read as before:
 the codec parameters' matrix, else by the frame height; layers that disagree are told by the first frame, which the viewport takes
-from the source's probe, while a recent project's thumbnail reads by the codec parameters alone for now (SDR frame headers under a
-PQ `colr`: BT.2020).
+from the video's probe (the source's and the result's), while a recent project's thumbnail reads by the codec parameters alone
+for now (SDR frame headers under a PQ `colr`: BT.2020).
 Passthrough keeps its effective tags - the matrix BT.2020 kept, an unspecified matrix / primaries of PQ / HLG, wide gamut and a log
 curve written as BT.2020 and a missing transfer of wide gamut as BT.709 (MP4 / MOV write `colr` only with all three) - and a PQ / HLG
 source's mastering display, light level
@@ -421,8 +421,10 @@ comfyui` (under other primaries, P3, with the note that their SDR comes with HDR
 video against an SDR result) are warned of - PSNR then measures the difference of the domains -, a side of pq / hlg codes adds a line
 that Y weighs them by BT.709, and `--json` names both domains (not for two sides of the SDR path - an SDR video or a pass without
 `primaries` -, which keep the old warning and JSON; a pass of SDR BT.709 from HDR, `srgb` / `bt709`, is not one). A video whose codes
-are not read (`not supported`: a matrix the reading has no Y'CbCr for, a Dolby Vision IPT base, RGB HDR, layers that disagree) is
-measured as before as well - by the SDR reading, with no domain in the JSON and no line of weights.
+are not read (`not supported`: a matrix the reading has no Y'CbCr for, a Dolby Vision IPT base, RGB HDR, layers that disagree) is a
+side of the SDR path as well: it is measured by the SDR reading as before, and against another side of the SDR path the warning and
+JSON stay the old ones; against pq / hlg, wide-gamut or log codes or a pass `srgb` / `bt709` the JSON names the domains (this video's:
+`srgb` without primaries), a domain that differs is warned of, and pq / hlg codes add the line of weights.
 
 Paths may contain any letters: `dlssvid` and `dlssvid-gui` run with UTF-8 as their code page. The CLI prints UTF-8,
 so in a console with the OEM code page (866 on Russian Windows) Cyrillic in its output reads wrong; `chcp 65001` first.

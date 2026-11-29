@@ -137,11 +137,11 @@ public:
     static std::optional<ViewportSource> PassFolderSource(const std::filesystem::path& dir, const std::string& name, const std::string& pass,
                                                           const std::string& version = {});
     static std::optional<ViewportSource> VideoSource(const std::string& name, const std::filesystem::path& file);
-    // TC-2 (review r4): the first look at the source video `file` taken and cached (a Probe() open with its colour probe; the look is cached
-    // per file) before its VideoSource - which looks at no frame itself and reads the colour by a cached look only (else by the tags) - so a
-    // mixed-signalling source is shown, and its proxy read, as info and the card read it. One rule for the GUI (AppModel::reloadSources)
-    // and `dlssvid render`, called before the sources are set. A missing file or one that does not open: nothing (the reader that needs
-    // it says why).
+    // TC-2 (review r4): the first look at a viewport video `file` - the source, and since review r10 the result - taken and cached (a Probe()
+    // open with its colour probe; the look is cached per file) before its VideoSource - which looks at no frame itself and reads the colour
+    // by a cached look only (else by the tags) - so a mixed-signalling video is shown, and its proxy read, as info and the card read it.
+    // One rule for the GUI (AppModel::reloadSources) and `dlssvid render`, called before the sources are set. A missing file or one that
+    // does not open: nothing (the reader that needs it says why).
     static void ProbeSourceLook(const std::filesystem::path& file);
 
     // Reference image size (the "source" video or the first source), as shown: an anamorphic source stretched to square pixels (TASK-0073:

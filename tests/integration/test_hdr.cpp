@@ -652,6 +652,51 @@ TEST_CASE("dlssvid render reads a mixed-signalling source as its probe does, wit
     }
 }
 
+// TC-2 review r10: the result video is read as its probe does too - `dlssvid render` takes the result's first look before it sets the
+// sources, as the source's (FrameStore::VideoSource takes a cached look for every video, and --proxy build's proxy check probes the
+// result on its own: without that probe --proxy off read the result by the BT.2020 matrix of its tags, --proxy build by its look). I24's
+// clip (flat) as --result, an SDR source: the result's pixel is its probe's View() with --proxy off as with --proxy build. Cb = Cr = 0.2:
+// G' 0.45 by BT.2020, 0.39 by BT.601.
+TEST_CASE("dlssvid render reads a mixed-signalling result as its probe does, with --proxy off and build",
+          "[integration][hdr][cache][cli][viewport][regression]") {
+    const auto dir = Dir("render_mixed_result");
+    const YuvCodes codes{590, 691, 691};
+    ClipSpec mixedSpec = Small("prores_ks", "yuv422p10le");
+    mixedSpec.color = Tags(9, 9, 16);
+    mixedSpec.frameColor = [](int64_t) { return Tags(1, 1, 1); };
+    const auto mixed = WriteFlatClip(dir / "mixed.mov", mixedSpec, FlatPicture{codes, {}});
+    const auto sdr = WriteFlatClip(dir / "sdr.mkv", PqFfv1Spec({}, Tags(1, 1, 1)), FlatPicture{YuvCodes{400, 512, 512}, {}});
+    SetOld(mixed, std::chrono::minutes(60));  // settled: the render's look is cached for its viewport
+    SetOld(sdr, std::chrono::minutes(60));
+    auto u8 = [](float v) { return static_cast<int>(std::lround(std::clamp(v, 0.f, 1.f) * 255.f)); };
+    VideoDecoder probe(mixed, VideoDecoder::Probe());
+    const ColorPlan plan = ResolveColor(probe.Info());
+    REQUIRE(plan.codes == ColourStop::LayersDiffer);
+    const ColorInfo shown = plan.View();
+    REQUIRE(shown.matrix != ColorMatrix::Bt2020);
+    const CpuFrame frame = DecodeAll(mixed).at(0);
+    const PassImage want = YuvToRgb(frame, shown, PixelType::F16);
+    const PassImage byTags = YuvToRgb(frame, ColorInfo{ColorMatrix::Bt2020, ColorRange::Limited}, PixelType::F16);
+    CHECK(std::abs(u8(want.Get(32, 24, 1)) - u8(byTags.Get(32, 24, 1))) > 8);  // the precondition: the tags' reading differs
+    for (const char* proxy : {"off", "build"}) {
+        INFO("--proxy " << proxy);
+        const std::string name = std::string("result_") + proxy;
+        const auto png = dir / (name + ".png");
+        const CliRun r = RunAll({"render", "--warp", "-i", sdr.string(), "--result", mixed.string(), "--source", "result", "--passes",
+                                 (dir / (name + "_passes")).string(), "--frame", "0", "--proxy", proxy, "-o", png.string()},
+                                dir / (name + ".log"));
+        INFO(r.out);
+        REQUIRE(r.code == 0);
+        const PassImage img = ReadPng(png);
+        REQUIRE(img.width == 64);
+        REQUIRE(img.height == 48);
+        for (uint32_t ch = 0; ch < 3; ++ch) {
+            INFO("channel " << ch << ": " << img.Get(32, 24, ch) << ", want " << u8(want.Get(32, 24, ch)));
+            CHECK(std::abs(static_cast<int>(img.Get(32, 24, ch)) - u8(want.Get(32, 24, ch))) <= 1);
+        }
+    }
+}
+
 TEST_CASE("A first look decodes frames an edit list discards: a cut made by stream copy", "[integration][hdr][gpu]") {
     // a long-GOP HEVC whose MP4 edit list starts 100 frames after its only keyframe: the demuxer marks those 100 packets discard (an
     // intra codec would not do: its index starts at the cut's own keyframe)

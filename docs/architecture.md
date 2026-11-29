@@ -794,8 +794,10 @@ dlssvid process ── ProcessRunner::RunProcess ── depth ─▶ flow ─▶
   декодируется поток. `ColorConvert`: `YuvToRgb` / `YuvToRgba16f` / `RgbToYuv` для любой раскладки, ограниченный диапазон
   масштабируется с глубиной (64…940 при 10 битах), 8-битный путь арифметически тот же, что был (golden не меняются).
   `VideoEncoder` берёт первый формат кодера, в который кадр ложится без потерь (`yuv420p10le` для FFV1 и ProRes, `p010le` /
-  `yuv444p16le` со сдвигом в старшие биты для NVENC), пишет цветовые теги (`ColorTags`: матрица и диапазон конверсии,
-  primaries и transfer источника) и тег `hvc1` для HEVC в MP4/MOV. Политика результата — `core/io/OutputFormat`:
+  `yuv444p16le` со сдвигом в старшие биты для NVENC), пишет цветовые теги (`ColorTags`: матрица и диапазон конверсии;
+  primaries и transfer — источника на SDR-пути, вне его — по плану, `ColorPlan::EncodeTags()` / `PassthroughTags()`: у SDR
+  BT.709 из HDR — 1/1/1 с диапазоном источника, у широкого охвата и лога, как и в сквозном режиме, — `WrittenTags`) и тег
+  `hvc1` для HEVC в MP4/MOV. Политика результата — `core/io/OutputFormat`:
   `OutputFormatRequest` (разрядность auto / 8 / 10 / 12, цветность auto / 420 / 422 / 444) против таблицы кодеков
   (`KnownCodecs`: H.264 NVENC — только 8 бит; HEVC NVENC — 8/10, 4:2:0 и 4:4:4; AV1 NVENC — 8/10, 4:2:0; ProRes — 10,
   4:2:2 / 4:4:4; FFV1 — всё) и раскладки источника: «auto» — разрядность источника в пределах кодека, цветность 4:2:0 для
@@ -853,8 +855,8 @@ dlssvid process ── ProcessRunner::RunProcess ── depth ─▶ flow ─▶
   при `FromHdr()` подаёт тонмапперу `srgb` (`NrTonemapOf`): кадры уже SDR. `export` — `ResolveExportColour` (`DynamicRange`: коды
   по умолчанию, SDR из HDR по `sdr` или пресету comfyui; сетка классов и режимов — в её комментарии), `compare` — `MeasureDecode()`
   и домен `CodesPass()`. Вьюпорт и миниатюры читают `View()`: у HDR — коды без перевода (до TC-3). Вьюпорт (GUI и `dlssvid render`)
-  берёт взгляд пробы источника, снятый до `SetSources` (`FrameStore::ProbeSourceLook`; сам `VideoSource` кадров не смотрит): источник со
-  смешанной разметкой читается по первому кадру, как в `info`, при любом `--proxy`.
+  берёт взгляд пробы источника и видео результата, снятый до `SetSources` (`FrameStore::ProbeSourceLook`; сам `VideoSource` кадров не
+  смотрит): видео со смешанной разметкой читается по первому кадру, как в `info`, при любом `--proxy` и любой истории кеша взглядов.
   Перевод HDR→SDR (TC-1, TASK-0080) — версия `sdr1` (`kHdrToSdrToken`; другая версия — другой токен и пересчёт пассов):
   `ColorInfo{convert = HdrToSdr1, curve, gamut}` ведёт `YuvToRgb` / `YuvToRgba16f` через `HdrTransfer`
   (`core/convert/HdrTransfer`: свет кодов PQ или HLG с OOTF 1000 нит, BT.2390 EETF 1000 → 203 нит по maxRGB, таблицы
