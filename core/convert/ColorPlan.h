@@ -104,7 +104,8 @@ void RequireColour(const ColorPlan& plan, ColourUse use, const std::string& wher
 
 // TC-2: the frames of a source processed by its class turned to another class (an SDR stretch in a PQ source ...): processing stops at
 // the first such frame - the frames after it would be read with the wrong colour. A legacy source keeps the warning of before
-// (ClassChangeText, the result's warnings).
+// (ClassChangeText, the result's warnings). Seen by a decoder reading from the first frame only (VideoDecoder::ClassChange): after a
+// seek - `nr --start` through the video past kSequentialSeekFrames, so the GUI's NR preview there - the class is not checked.
 class ColourClassChanged : public Error {
 public:
     ColourClassChanged(const ColorClassChange& change, const std::string& message) : Error(message), change(change) {}

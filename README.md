@@ -374,7 +374,10 @@ reading is a plan error, an unlabelled one and a scene list of another reading a
 turn another class part way (an SDR part joined to a PQ one) stop the processing of such a source at the first of them ("frame N and
 on are SDR (...), the source is processed as HDR PQ: cut the video at frame N; passthrough (no stages) keeps both parts"); what the
 stage wrote of its passes by then is removed (`process` and the stage commands alike: a later run would adopt a pass cut there), a pass
-the run did not touch stays. Still refused before anything is hashed, saying what the source is and that `--passthrough` (the
+the run did not touch stays. The class is checked on frames read from the first one on: `process`, the stage commands, `export` and the
+encode, and `nr --start` up to 48 frames in (it reads them through). A read that seeks to a later frame is not checked - `nr --start`
+further in through the video, and so the GUI's NR preview there without `color_sr`: frames of another class past the seek are read with
+the colour the source reads as, without a stop. Still refused before anything is hashed, saying what the source is and that `--passthrough` (the
 GUI's «Обработать · только кодирование», every stage off) writes it as it is: PQ / HLG under other primaries (P3: with HDR results, a
 later version), a matrix the reading has no Y'CbCr for (ICtCp / BT.2020 CL, YCgCo …), a file whose layers disagree (SDR frame headers
 under a PQ `colr`). The viewport and the thumbnails still show an HDR source's codes without the transfer (the files are not

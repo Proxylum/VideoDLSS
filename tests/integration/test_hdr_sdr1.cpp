@@ -22,6 +22,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1503,6 +1504,101 @@ TEST_CASE("Inputs of a stage off made before TC: an error if labelled, a note if
         CHECK(Decision(p, "nr").inputs.count("depth_dlss") == 1);
         CHECK(Decision(p, "nr").error.empty());
         CHECK_FALSE(HasConvert(p.warnings));
+    }
+}
+
+// I25, the other branches of the stage-off inputs (TC-2 review r3; S5's D-S5-3 / D-S5-4), by the plan alone: a guide labelled with another
+// reading's colour token (made when the source read as HLG) is refused in its own words; mv_dlss of flow off is judged as depth_dlss of
+// depth off; a wide-gamut or log source's guide made before its colour was read is refused without «HDR-»; fg reads the guides by DLSS-G
+// only (blend: neither an error nor a note); a scene list without a label (an earlier version's) is noted as such
+TEST_CASE("Inputs of a stage off: another reading's token, the vectors, wide gamut and log, fg without DLSS-G, an unlabelled scene list",
+          "[integration][hdr][sdr1][process]") {
+    const auto dir = Dir("inputs_off_branches");
+    // the guide `pass` (depth_dlss / mv_dlss) of 64 x 48, 8 frames, labelled `label` ("": none)
+    auto guide = [](const std::filesystem::path& root, const char* pass, const std::string& label) {
+        const PassKind kind = std::string(pass) == "mv_dlss" ? PassKind::MvDlss : PassKind::DepthDlss;
+        std::filesystem::remove_all(root / pass);
+        Manifest m = Manifest::ForPass(kind, 64, 48, FileFormat::Exr);
+        m.sourceFormat = label;
+        PassWriter wr(root / pass, m);
+        for (int64_t f = 0; f < 8; ++f) wr.WriteFrame(f, MakePassImage(kind, 64, 48));
+        wr.Finish();
+    };
+    const auto refusal = [](const char* pass, const char* stage, const char* made) {
+        return "Пасс " + std::string(pass) + " (стадия «" + stage + "») " + made + ": включите эту стадию или удалите пасс";
+    };
+    const auto clip = PqCutsClip(dir / "pq.mkv");
+    const auto root = dir / "passes";
+    std::filesystem::create_directories(root);
+    ProcessOptions nr = OnlyStages(clip, root, {"nr"});  // NR reads both guides and the scene list; depth, flow and scenes off
+    ApplyParamSpec(nr.stages, "nr.backend=stub");
+    // another reading's token: refused, not as one made before the colour was read
+    guide(root, "depth_dlss", "yuv420p10+g.hlg.sdr1");
+    const ProcessPlan hlg = PlanProcess(nr);
+    REQUIRE(Decision(hlg, "nr").inputs.count("depth_dlss") == 1);
+    CHECK(Decision(hlg, "nr").error == refusal("depth_dlss", "Глубина", "сделан при другом чтении цвета источника"));
+    CHECK_FALSE(HasKey(hlg.warnings, "convert.guide_unlabelled"));
+    std::filesystem::remove_all(root / "depth_dlss");
+    // the vectors of flow off: labelled before TC-2 refused, this reading's taken, unlabelled noted
+    guide(root, "mv_dlss", "yuv420p10");
+    const ProcessPlan mvBefore = PlanProcess(nr);
+    REQUIRE(Decision(mvBefore, "nr").inputs.count("mv_dlss") == 1);
+    CHECK(Decision(mvBefore, "nr").error == refusal("mv_dlss", "Векторы движения", "сделан до учёта цвета HDR-источника"));
+    guide(root, "mv_dlss", "yuv420p10+g.pq.sdr1");
+    CHECK(Decision(PlanProcess(nr), "nr").error.empty());
+    guide(root, "mv_dlss", "");
+    const ProcessPlan mvUnlabelled = PlanProcess(nr);
+    CHECK(Decision(mvUnlabelled, "nr").error.empty());
+    REQUIRE(HasKey(mvUnlabelled.warnings, "convert.guide_unlabelled"));
+    CHECK_THAT(NoteOf(mvUnlabelled.warnings, "convert.guide_unlabelled")->text, ContainsSubstring("mv_dlss carries no label of the source's colour"));
+    CHECK_THAT(NoteOf(mvUnlabelled.warnings, "convert.guide_unlabelled")->text, ContainsSubstring("switch the stage flow on"));
+    std::filesystem::remove_all(root / "mv_dlss");
+    // a scene list without a label: found on a source an earlier version read
+    {
+        VideoDecoder dec(clip);
+        ScenesStageOptions s;
+        s.outputDir = root;
+        s.sourceFile = clip.filename().string();
+        s.sourceHash = "sha256:" + Sha256File(clip);
+        AnalyseScenes(dec, s);
+    }
+    REQUIRE(Manifest::Load(root / kScenesPass).sourceFormat.empty());
+    const ProcessPlan scenes = PlanProcess(nr);
+    REQUIRE(Decision(scenes, "nr").inputs.count(kScenesPass) == 1);
+    CHECK(Decision(scenes, "nr").error.empty());
+    REQUIRE(HasKey(scenes.warnings, "convert.scenes_before"));
+    CHECK_THAT(NoteOf(scenes.warnings, "convert.scenes_before")->text, ContainsSubstring("found on a source read by an earlier version, not on the picture"));
+    std::filesystem::remove_all(root / kScenesPass);
+
+    // fg alone: blend reads no guide - an old one is neither an error nor a note; DLSS-G reads it - refused
+    ProcessOptions fg = OnlyStages(clip, root, {"fg"});
+    ApplyParamSpec(fg.stages, "fg.backend=blend");
+    for (const char* label : {"yuv420p10", ""}) {
+        INFO("fg blend, label '" << label << "'");
+        guide(root, "depth_dlss", label);
+        const ProcessPlan blend = PlanProcess(fg);
+        REQUIRE(Decision(blend, "fg").inputs.count("depth_dlss") == 1);
+        CHECK(Decision(blend, "fg").error.empty());
+        CHECK_FALSE(HasKey(blend.warnings, "convert.guide_unlabelled"));
+    }
+    guide(root, "depth_dlss", "yuv420p10");
+    ApplyParamSpec(fg.stages, "fg.backend=dlssg");
+    CHECK(Decision(PlanProcess(fg), "fg").error == refusal("depth_dlss", "Глубина", "сделан до учёта цвета HDR-источника"));
+
+    // wide gamut and log: their guide of before is refused without «HDR-»; their own token taken
+    for (const auto& [name, tags, token] : {std::tuple{"wide", Tags(9, 9, 1), "+g.2020"}, std::tuple{"log", Tags(9, 9, 9), "+g.log"}}) {
+        INFO(name);
+        ClipSpec spec = Small("ffv1", "yuv420p10le", 8);
+        spec.color = tags;
+        const auto source = WriteClip(dir / (std::string(name) + ".mkv"), spec);
+        const auto passes = dir / (std::string(name) + "_passes");
+        std::filesystem::create_directories(passes);
+        ProcessOptions o = OnlyStages(source, passes, {"nr"});
+        ApplyParamSpec(o.stages, "nr.backend=stub");
+        guide(passes, "depth_dlss", "yuv420p10");
+        CHECK(Decision(PlanProcess(o), "nr").error == refusal("depth_dlss", "Глубина", "сделан до учёта цвета источника"));
+        guide(passes, "depth_dlss", std::string("yuv420p10") + token);
+        CHECK(Decision(PlanProcess(o), "nr").error.empty());
     }
 }
 

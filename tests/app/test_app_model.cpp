@@ -11584,6 +11584,76 @@ TEST_CASE("An HDR source with every stage off is passed through and its stage ca
     for (QPushButton* b : RunAloneButtons(sdrPanel)) CHECK(b->isEnabled());
 }
 
+// TC-2 review r3: the viewport reads the source as its probe does from the first open in a process on. It takes the look a probe cached
+// (FrameStore::VideoSource looks at no frame itself), and openVideo / openProject set the sources before their plan probes the source -
+// reloadSources probes first. A mixed-signalling source (codec parameters PQ BT.2020, frames SDR BT.709: LayersDiffer) is shown by the
+// SDR reading, not through the BT.2020 matrix of its tags; PQ keeps BT.2020; an SDR source reads as before
+TEST_CASE("AppModel: the viewport reads a mixed-signalling source as its probe does from the first open on", "[app][hdr][regression]") {
+    App();
+    const auto d = Dir("hdr_viewport_look");
+    // I24's clip: ProRes, colr 9/9/16, frame headers 1/1/1 - of an hour ago (a look at a file written in the last 2 s is not cached)
+    const auto mixedClip = [&](const char* name) {
+        ClipSpec s = Small("prores_ks", "yuv422p10le", 2);
+        s.color = Tags(9, 9, 16);
+        s.frameColor = [](int64_t) { return Tags(1, 1, 1); };
+        const auto clip = WriteClip(d / name, s);
+        std::filesystem::last_write_time(clip, std::filesystem::file_time_type::clock::now() - std::chrono::minutes(60));
+        REQUIRE_FALSE(FirstLookIfCached(clip, FirstLook::Decode));  // nothing in this process has looked at it
+        return clip;
+    };
+    const auto probed = [](const std::filesystem::path& clip) { return ResolveColor(VideoDecoder(clip, VideoDecoder::Probe()).Info()); };
+    const auto viewportColour = [](AppModel& m) {
+        const ViewportSource* s = m.store().FindSource("source");
+        REQUIRE(s);
+        REQUIRE(s->hasColor);
+        return s->color;
+    };
+    {
+        INFO("openVideo");
+        const auto clip = mixedClip("mixed.mov");
+        AppModel model(true);
+        model.openVideo(Q(clip));
+        const ColorInfo shown = viewportColour(model);
+        const ColorPlan plan = probed(clip);
+        REQUIRE(plan.codes == ColourStop::LayersDiffer);
+        CHECK(model.colourStop() == ColourStop::LayersDiffer);
+        CHECK(shown == plan.View());
+        CHECK(shown.matrix != ColorMatrix::Bt2020);
+    }
+    {
+        INFO("openProject");
+        const auto clip = mixedClip("mixed_project.mov");
+        Project p = Project::Create(clip, d / "passes");
+        p.Save(d / "mixed.dlssvid.json");
+        AppModel model(true);
+        model.openProject(Q(d / "mixed.dlssvid.json"));
+        const ColorInfo shown = viewportColour(model);
+        const ColorPlan plan = probed(clip);
+        REQUIRE(plan.codes == ColourStop::LayersDiffer);
+        CHECK(shown == plan.View());
+        CHECK(shown.matrix != ColorMatrix::Bt2020);
+    }
+    {
+        INFO("PQ");
+        const auto clip = PqClip(d, "pq.mkv", RawTags{9, 9, 16, 1, 0});
+        AppModel model(true);
+        model.openVideo(Q(clip));
+        const ColorInfo shown = viewportColour(model);
+        CHECK(shown == probed(clip).View());
+        CHECK(shown.matrix == ColorMatrix::Bt2020);
+    }
+    {
+        INFO("SDR");
+        const auto clip = PqClip(d, "sdr.mkv", RawTags{1, 1, 1, 1, 0});
+        AppModel model(true);
+        model.openVideo(Q(clip));
+        const ColorInfo shown = viewportColour(model);
+        REQUIRE(probed(clip).legacy);
+        CHECK(shown == ColorInfoFromStream(VideoDecoder(clip, VideoDecoder::Probe()).Info()));  // as before TC
+        CHECK(shown.matrix == ColorMatrix::Bt709);
+    }
+}
+
 // TASK-0082 (A6): wide gamut SDR processes as its codes under its tags - no stop, no SDR from HDR, the tooltip says it; into a container
 // without colour tags it is refused before any stage, and the cards say the output's refusal (the said kind - not the source's stop)
 TEST_CASE("A wide-gamut source processes as codes with its tooltip", "[app][hdr]") {
