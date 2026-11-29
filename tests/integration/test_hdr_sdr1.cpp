@@ -1743,9 +1743,9 @@ TEST_CASE("Into AVI: wide gamut refused before any stage, SDR from HDR written w
 // I21 (tc-plan §4.5, §7.2): export of a PQ clip writes its codes as they are by default and with --dynamic-range hdr (pq / bt2020: the
 // frames of the codes' decode bit for bit), SDR BT.709 from HDR with --dynamic-range sdr and the comfyui preset (srgb / bt709: the frames of
 // Colour()); a wide-gamut source has no SDR; --matrix bt2020 is taken; the export of a source turning SDR stops at its first SDR frame.
-// A pass folder is exported as it holds: its pq codes are not turned into SDR (D13; under P3 without the hint to the video, which has no SDR
-// of them either: review r1 of TC-2), an SDR one has no HDR codes, a wide one no SDR. The SDR source's manifest is TC-1's guard I28
-// (test_sdr_guards.cpp).
+// A pass folder is exported as it holds: its pq or hlg codes go as they are (by default and with hdr) and are not turned into SDR (D13;
+// under P3 without the hint to the video, which has no SDR of them either: review r1 of TC-2), an SDR one has no HDR codes, wide and log
+// ones go as they are, with no SDR, hdr or comfyui (review r9). The SDR source's manifest is TC-1's guard I28 (test_sdr_guards.cpp).
 TEST_CASE("export of PQ: codes by default, SDR for comfyui and --dynamic-range sdr, --matrix bt2020", "[integration][hdr][sdr1][cli][export]") {
     const auto dir = Dir("export");
     const auto pq = PqFfv1(dir, "pq.mkv");
@@ -1896,6 +1896,48 @@ TEST_CASE("export of PQ: codes by default, SDR for comfyui and --dynamic-range s
     refused("from_log_sdr", {"export", "--from-dir", logDir, "--dynamic-range", "sdr"},
             "export: " + logDir + ": SDR is not available for the log / bt2020 codes of the pass: wide gamut and log curves are not converted - export them "
                                   "as they are without --dynamic-range sdr");
+    // the rest of the folder grid (review r9 of TC-2): HLG codes go as pq's do, pq with hdr too; wide and log export as they hold
+    auto exportedFrom = [&](const std::string& name, const std::string& folder, std::vector<std::string> extra, const char* cs, const char* primaries) {
+        std::vector<std::string> args{"export", "--from-dir", folder, "-o", (dir / name).string()};
+        args.insert(args.end(), extra.begin(), extra.end());
+        const CliRun r = RunAll(args, dir / (name + ".log"));
+        INFO(r.out);
+        REQUIRE(r.code == 0);
+        nlohmann::json j = ReadJson(dir / name / Manifest::kFileName);
+        CHECK(j["colorspace"] == cs);
+        CHECK(j["primaries"] == primaries);
+    };
+    REQUIRE(exported("hlg", PqFfv1(dir, "hlg.mkv", {}, Tags(9, 9, 18)).string(), {})["colorspace"] == "hlg");
+    const std::string hlgDir = (dir / "hlg").string();
+    exportedFrom("from_hlg_auto", hlgDir, {}, "hlg", "bt2020");
+    exportedFrom("from_hlg_hdr", hlgDir, {"--dynamic-range", "hdr"}, "hlg", "bt2020");
+    const std::string hlgHint = "export: " + hlgDir + ": the pass holds the HDR codes hlg / bt2020 as they are, and a pass is not converted - SDR from HDR "
+                                                      "is read from the video: export --input <video> --preset comfyui (or --dynamic-range sdr)";
+    refused("from_hlg_comfy", {"export", "--from-dir", hlgDir, "--preset", "comfyui"}, hlgHint);
+    refused("from_hlg_sdr", {"export", "--from-dir", hlgDir, "--dynamic-range", "sdr"}, hlgHint);
+    {  // hlg under P3: no SDR reading in the video either - no hint to it
+        ColourPassSpec hlgP3;
+        hlgP3.kind = PassKind::ColorSource;
+        hlgP3.colorspace = "hlg";
+        hlgP3.primaries = "smpte432";
+        const std::string hlgP3Dir = WriteColourPass(dir / "hlg_p3_pass", hlgP3).string();
+        CHECK_THAT(refused("from_hlg_p3_comfy", {"export", "--from-dir", hlgP3Dir, "--preset", "comfyui"},
+                           "export: " + hlgP3Dir + ": the pass holds the HDR codes hlg / smpte432 as they are, and HDR under primaries smpte432 has "
+                                                   "no SDR reading yet - it comes with HDR results (a later version); export its codes as they are "
+                                                   "without the comfyui preset"),
+                   !ContainsSubstring("export --input <video>"));
+    }
+    exportedFrom("from_codes_hdr", codes, {"--dynamic-range", "hdr"}, "pq", "bt2020");
+    exportedFrom("from_wide", wideDir, {}, "srgb", "bt2020");  // not turned into SDR, not refused
+    exportedFrom("from_log", logDir, {}, "log", "bt2020");
+    refused("from_log_hdr", {"export", "--from-dir", logDir, "--dynamic-range", "hdr"},
+            "export: " + logDir + ": the pass is not HDR (log / bt2020): its codes are written as they are anyway - export it without --dynamic-range hdr");
+    refused("from_log_comfy", {"export", "--from-dir", logDir, "--preset", "comfyui"},
+            "export: " + logDir + ": the comfyui preset takes SDR BT.709, and the pass holds log / bt2020 codes, which are not converted - export them as "
+                                  "they are without the preset");
+    refused("from_wide_sdr", {"export", "--from-dir", wideDir, "--dynamic-range", "sdr"},
+            "export: " + wideDir + ": SDR is not available for the srgb / bt2020 codes of the pass: wide gamut and log curves are not converted - export "
+                                   "them as they are without --dynamic-range sdr");
     {  // a pass of no colour has no dynamic range
         Manifest mask = Manifest::ForPass(PassKind::Mask, 8, 4, FileFormat::Png);
         PassWriter writer(dir / "mask", mask);
@@ -2018,9 +2060,17 @@ TEST_CASE("h264_nvenc result of PQ processing in MP4 is tagged 1/1/1 and publish
     CHECK(s.colorPrimaries == 1);
     CHECK(s.colorTrc == 1);
     CHECK(s.colorRange == 1);
-    CHECK(s.container == Tags(1, 1, 1, 1));  // colr
-    // the VUI alone: bitstreamOnly keeps the decoder from filling unsaid frame tags from MP4's colr
-    CHECK(FrameColors(o.output, 1, true).at(0) == Tags(1, 1, 1, 1));
+    // colr, then the VUI alone (bitstreamOnly keeps the decoder from filling unsaid frame tags from MP4's colr) - tag by tag, not as a
+    // RawTags: that compares the chroma location too, and FFmpeg's H.264 decoder says one (left) for every SPS with a VUI (review r9)
+    CHECK(s.container.matrix == 1);
+    CHECK(s.container.primaries == 1);
+    CHECK(s.container.trc == 1);
+    CHECK(s.container.range == 1);
+    const RawTags vui = FrameColors(o.output, 1, true).at(0);
+    CHECK(vui.matrix == 1);
+    CHECK(vui.primaries == 1);
+    CHECK(vui.trc == 1);
+    CHECK(vui.range == 1);
     CHECK_FALSE(s.hdr.mdcv);
     CHECK_FALSE(s.hdr.cll);
 }
