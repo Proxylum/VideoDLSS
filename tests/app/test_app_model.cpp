@@ -12422,6 +12422,8 @@ TEST_CASE("The versions panel marks passes made before HDR was read", "[app][hdr
         CHECK(states.size() == 9);
         CHECK(stateOf(states, "color_sr", true) == now + sep + before);
         CHECK(stateOf(states, "color_sr", false) == previous + sep + other);
+        CHECK(toneOf(states, "color_sr", true) == "warn");
+        CHECK(toneOf(states, "color_sr", false) == "muted");  // a marked previous version: the stage does not read it
         CHECK(stateOf(states, "mv_dlss", true) == now + sep + before);
         for (const auto& [key, label] : states) CHECK_FALSE(label->text().contains(QString::fromUtf8("HDR")));
     }
