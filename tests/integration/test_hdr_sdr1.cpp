@@ -94,6 +94,7 @@ TEST_CASE("Flat clips keep their exact codes in FFV1 at 8 10 and 12 bits in 4:2:
     const auto cut = WriteFlatClipWith(dir / "cuts.mkv", cuts, [](int64_t i) { return FlatPicture{{i < 2 ? 450 : 855, 512, 512}, {}}; });
     CHECK(SampleAt(cut, 1, 20, 20).codes == YuvCodes{450, 512, 512});
     CHECK(SampleAt(cut, 2, 20, 20).codes == YuvCodes{855, 512, 512});
+    CHECK(SampleAt(cut, 2, 20, 20).tags == Tags(9, 9, 16, 1));  // PqFfv1Spec's tags, limited range by default, no container's of its own
 
     // a test's mistakes throw instead of writing another picture
     const FrameDesc d420 = FrameDescFor(PqFfv1Spec());
