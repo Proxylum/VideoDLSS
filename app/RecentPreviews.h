@@ -12,9 +12,11 @@ namespace dlssvid {
 
 // Previews for the start screen's recent cards (mockup «1 · Стартовый экран»): a 96×40 frame of the video and its
 // «1920×800 24 fps» line — with the result's «→ 3840×1600 48 fps» and the result's frame when the result exists.
-// Made once per file on a worker thread (FFmpeg on the CPU: the first frame that is not black) and cached as a PNG
-// under the cache directory, keyed by the files' paths, sizes and modification times, so the start screen never
-// waits for a decoder and a re-encoded result gets a fresh preview.
+// Made once per file on a worker thread (FFmpeg on the CPU: the first frame that is not black, read as ColorPlan::Thumbnail()
+// says - TASK-0083, TC-3: an HDR video as SDR BT.709 from HDR, as the guide stages read it, its class by the first look, a stopped
+// one as the viewport shows it) and cached as a PNG under the cache directory, keyed by the files' paths, sizes and
+// modification times and the shown file's colour reading, so the start screen never waits for a decoder and a re-encoded
+// result gets a fresh preview.
 class RecentPreviews : public QObject {
     Q_OBJECT
 public:
@@ -34,11 +36,14 @@ public:
     // TASK-0076: the previews without an image because NVDEC did not start (Preview::retry) are forgotten - the next get() makes them
     // again (StartPage::refresh: the page shown again or the recents changed, a project opened among them - not on every previewReady)
     void forgetRetries();
-    // Makes one synchronously (the worker; tests): the disk cache first, then the decoder.
+    // Makes one synchronously (the worker; tests): a probe of the shown file's colour (TC-3: the result if any, else the video), the
+    // disk cache, then the decoder.
     static Preview Make(const QString& video, const QString& result = {});
     static QString CacheDir();
     static void SetCacheDir(const QString& dir);  // tests: away from the user's cache
-    static QString CacheFile(const QString& video, const QString& result);  // where Make() keeps the PNG
+    // Where Make() keeps the PNG. `token` (TASK-0083, TC-3): the shown file's colour reading - its guide token (g.pq.sdr1 ...), a stopped
+    // one's "stop.<kind>"; none for an SDR video on the legacy path, whose key is the "v3" one as before
+    static QString CacheFile(const QString& video, const QString& result, const QString& token = {});
 
 signals:
     void previewReady(const QString& video);

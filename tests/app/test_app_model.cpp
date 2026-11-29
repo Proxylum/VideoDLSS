@@ -1531,8 +1531,8 @@ TEST_CASE("RecentPreviews: a turned clip's thumbnail and line as shown; one the 
     CHECK(p.meta == QString::fromUtf8("32×48 24 fps"));
 }
 
-// TASK-0080 (TC-1, guard of the SDR path): the thumbnail key of an SDR video is the "v3" formula of the file stamps - HDR sources get a
-// colour token in TC-3, an SDR one keeps its cached PNG. The stamp is computed here, not taken from RecentPreviews.
+// TASK-0080 (TC-1, guard of the SDR path): the thumbnail key of an SDR video is the "v3" formula of the file stamps - HDR sources have a
+// colour token after them since TC-3 (A7 below), an SDR one keeps its cached PNG. The stamp is computed here, not taken from RecentPreviews.
 TEST_CASE("RecentPreviews: the thumbnail key of an SDR video is the v3 formula", "[app][previews][hdr][regression]") {
     App();
     const auto d = Dir("previews_sdr_key");
@@ -1552,6 +1552,164 @@ TEST_CASE("RecentPreviews: the thumbnail key of an SDR video is the v3 formula",
     };
     CHECK(RecentPreviews::CacheFile(clip, {}) == file("v3\n" + stamp(clip) + "\n"));
     CHECK(RecentPreviews::CacheFile(clip, result) == file("v3\n" + stamp(clip) + "\n" + stamp(result)));
+}
+
+// TASK-0083 (HDR step TC-3, A7): a thumbnail reads the shown file (the result when there is one) as ColorPlan::Thumbnail() says - PQ and
+// HLG as SDR BT.709 from HDR (the guides' reading; HLG of a ProRes whose colr says 9/9/14 by its first look), a stopped source as the
+// viewport shows it (ICtCp, a Dolby Vision IPT base, mixed signalling by its first frame) - and its cache key has that reading's token
+// after the stamps (D28: a stopped one's "stop.<kind>"), so the PNG the build before cached under "v3" is not reused; an SDR video keeps
+// "v3". One probe gives both, its look the only one at the file; a file it cannot open reads no PNG. Flat frames: after Cover every
+// pixel is alike, R = G = B (tc-plan §6: PQ 573 -> 230.50, HLG 721 -> 230.38; the codes untranslated 573 -> 148, 721 -> 191).
+TEST_CASE("Thumbnails of HDR sources are translated and keyed with the token; SDR keeps v3", "[app][previews][hdr][regression]") {
+    App();
+    const auto d = Dir("previews_hdr");
+    const QString cache = Q(d / "cache");
+    RecentPreviews::SetCacheDir(cache);
+    QDir().mkpath(cache);
+    auto stamp = [](const QString& f) {
+        const QFileInfo fi(f);
+        return f + "|" + QString::number(fi.size()) + "|" + QString::number(fi.lastModified().toMSecsSinceEpoch());
+    };
+    auto file = [&](const QString& text) {
+        return cache + "/" + QString::fromLatin1(QCryptographicHash::hash(text.toUtf8(), QCryptographicHash::Sha1).toHex()) + ".png";
+    };
+    // a thumbnail cached under `png` before: one colour, its own line
+    auto cached = [](const QString& png, Qt::GlobalColor colour, const char* meta) {
+        QImage old(RecentPreviews::kWidth * RecentPreviews::kScale, RecentPreviews::kHeight * RecentPreviews::kScale, QImage::Format_RGB32);
+        old.fill(colour);
+        old.setText("meta", meta);
+        REQUIRE(old.save(png));
+    };
+    auto greyIn = [](const RecentPreviews::Preview& p, int lo, int hi) {
+        REQUIRE_FALSE(p.image.isNull());
+        const QRgb px = p.image.convertToFormat(QImage::Format_RGB32).pixel(96, 40);
+        INFO("R/G/B " << qRed(px) << "/" << qGreen(px) << "/" << qBlue(px));
+        for (const int v : {qRed(px), qGreen(px), qBlue(px)}) {
+            CHECK(v >= lo);
+            CHECK(v <= hi);
+        }
+    };
+    const FlatPicture pqGrey{{573, 512, 512}, {}};   // 10-bit: 203.70 nits PQ, the same level as HLG 721
+    const FlatPicture hlgGrey{{721, 512, 512}, {}};
+    ClipSpec sdrSpec = Small();  // SDR BT.709, 10-bit FFV1: the legacy path
+    sdrSpec.color = Tags(1, 1, 1);
+    {
+        INFO("PQ in FFV1: SDR BT.709 from HDR under the token g.pq.sdr1; the PNG of the v3 key not reused, the token's read back");
+        const QString pq = Q(WriteFlatClip(d / "pq.mkv", PqFfv1Spec(), pqGrey));
+        const QString v3 = file("v3\n" + stamp(pq) + "\n");
+        REQUIRE(RecentPreviews::CacheFile(pq, {}) == v3);
+        cached(v3, Qt::red, "old");
+        const RecentPreviews::Preview p = RecentPreviews::Make(pq);
+        CHECK(p.meta == QString::fromUtf8("64×48 24 fps"));
+        greyIn(p, 230, 231);  // not 148: the codes untranslated
+        const QString keyed = file("v3\n" + stamp(pq) + "\n\ng.pq.sdr1");
+        CHECK(RecentPreviews::CacheFile(pq, {}, "g.pq.sdr1") == keyed);
+        CHECK(QFileInfo::exists(keyed));
+        cached(keyed, Qt::blue, "keyed");  // the PNG Make reads is the token's
+        CHECK(RecentPreviews::Make(pq).meta == "keyed");
+    }
+    {
+        INFO("ProRes HLG (colr 9/9/14, frame headers 9/9/18), just written: HLG by the first look, the file looked at once");
+        const auto clip = WriteFlatClip(d / "hlg.mov", HlgProResSpec(), hlgGrey);
+        const QString hlg = Q(clip);
+        const int64_t looks = FirstFrameDecodes();
+        const RecentPreviews::Preview p = RecentPreviews::Make(hlg);
+        // the probe's look only - the frames read with its colour (a look at a file written in the last 2 s is not cached: a reader of
+        // the frames looking itself would decode it again)
+        CHECK(FirstFrameDecodes() == looks + 1);
+        greyIn(p, 229, 231);  // not 191: its codes by colr 9/9/14 alone (wide gamut)
+        CHECK(QFileInfo::exists(file("v3\n" + stamp(hlg) + "\n\ng.hlg.sdr1")));
+        // after Make, so that its probe met no look cached: the class is the first look's, the tags alone say wide gamut
+        CHECK(ResolveColor(VideoDecoder(clip, VideoDecoder::Probe()).Info()).GuideToken() == "g.hlg.sdr1");
+        VideoDecoder::Options tagsOnly = VideoDecoder::Probe();
+        tagsOnly.colorProbe = false;
+        CHECK(VideoDecoder(clip, tagsOnly).Info().color.cls == SourceClass::Wide);
+    }
+    {
+        INFO("ProRes HLG of an hour ago: its look cached by the first make, a make from the PNG decodes no frame for it");
+        const auto clip = WriteFlatClip(d / "hlg_aged.mov", HlgProResSpec(), hlgGrey);
+        std::filesystem::last_write_time(clip, std::filesystem::file_time_type::clock::now() - std::chrono::minutes(60));
+        const QString hlg = Q(clip);  // the stamp after the ageing
+        const int64_t first = FirstFrameDecodes();
+        const RecentPreviews::Preview p = RecentPreviews::Make(hlg);
+        CHECK(FirstFrameDecodes() == first + 1);
+        greyIn(p, 229, 231);
+        CHECK(QFileInfo::exists(file("v3\n" + stamp(hlg) + "\n\ng.hlg.sdr1")));
+        const int64_t second = FirstFrameDecodes();
+        CHECK(RecentPreviews::Make(hlg).meta == p.meta);
+        CHECK(FirstFrameDecodes() == second);
+    }
+    {
+        INFO("stopped sources give a thumbnail read as the viewport does (View()), keyed by their stop: ICtCp, a Dolby Vision IPT base");
+        ClipSpec ictcpSpec = Small();
+        ictcpSpec.color = Tags(14, 9, 16);
+        const auto ictcp = WriteFlatClip(d / "ictcp.mkv", ictcpSpec, pqGrey);
+        const RecentPreviews::Preview p = RecentPreviews::Make(Q(ictcp));
+        greyIn(p, 147, 149);  // its codes by the reading of before (ColorInfoFromStream): no SDR from HDR
+        CHECK(QFileInfo::exists(file("v3\n" + stamp(Q(ictcp)) + "\n\nstop.matrix")));
+        const ColorPlan ictcpPlan = ResolveColor(VideoDecoder(ictcp, VideoDecoder::Probe()).Info());
+        CHECK_FALSE(ictcpPlan.legacy);
+        CHECK(ictcpPlan.process == ColourStop::Matrix);
+        ClipSpec dvSpec = Small("ffv1", "yuv420p");
+        DoviConf p5;
+        p5.profile = 5;
+        dvSpec.hdr.dovi = p5;
+        dvSpec.color = Tags(2, 2, 2, 2);
+        const auto dv = WriteFlatClip(d / "dv5.mkv", dvSpec, FlatPicture{{128, 128, 128}, {}});
+        const RecentPreviews::Preview q = RecentPreviews::Make(Q(dv));
+        CHECK_FALSE(q.image.isNull());
+        CHECK(QFileInfo::exists(file("v3\n" + stamp(Q(dv)) + "\n\nstop.dolby vision ipt")));
+        const ColorPlan dvPlan = ResolveColor(VideoDecoder(dv, VideoDecoder::Probe()).Info());
+        CHECK_FALSE(dvPlan.legacy);
+        CHECK(dvPlan.process == ColourStop::DolbyVisionIpt);
+    }
+    {
+        INFO("mixed signalling (colr PQ BT.2020, frames SDR BT.709): read by its first frame as the viewport does; the v3 PNG not reused");
+        ClipSpec mixedSpec = Small("prores_ks", "yuv422p10le", 2);
+        mixedSpec.color = Tags(9, 9, 16);
+        mixedSpec.frameColor = [](int64_t) { return Tags(1, 1, 1); };
+        const auto clip = WriteFlatClip(d / "mixed.mov", mixedSpec, pqGrey);
+        const QString mixed = Q(clip);
+        cached(file("v3\n" + stamp(mixed) + "\n"), Qt::red, "old");
+        const RecentPreviews::Preview p = RecentPreviews::Make(mixed);
+        CHECK(p.meta == QString::fromUtf8("64×48 24 fps"));
+        greyIn(p, 147, 149);  // not 230: SDR from HDR of its codec parameters
+        CHECK(QFileInfo::exists(file("v3\n" + stamp(mixed) + "\n\nstop.layers differ")));
+        VideoDecoder::Options tagsOnly = VideoDecoder::Probe();
+        tagsOnly.colorProbe = false;
+        CHECK(VideoDecoder(clip, tagsOnly).Info().color.cls == SourceClass::Pq);
+    }
+    {
+        INFO("the shown file's token: the result's when there is one, not the source's");
+        const QString sdr = Q(WriteFlatClip(d / "sdr.mkv", sdrSpec, hlgGrey));
+        const QString pq = Q(WriteFlatClip(d / "pq_source.mkv", PqFfv1Spec(), pqGrey));
+        const QString pqResult = Q(WriteFlatClip(d / "pq_result.mkv", PqFfv1Spec(), pqGrey));
+        const QString sdrResult = Q(WriteFlatClip(d / "sdr_result.mkv", sdrSpec, hlgGrey));
+        const RecentPreviews::Preview sdrToPq = RecentPreviews::Make(sdr, pqResult);
+        CHECK(sdrToPq.meta == QString::fromUtf8("64×48 24 fps → 64×48 24 fps"));
+        greyIn(sdrToPq, 230, 231);
+        CHECK(QFileInfo::exists(file("v3\n" + stamp(sdr) + "\n" + stamp(pqResult) + "\ng.pq.sdr1")));
+        const RecentPreviews::Preview pqToSdr = RecentPreviews::Make(pq, sdrResult);
+        greyIn(pqToSdr, 190, 192);  // 721 by BT.709: 191.25
+        CHECK(QFileInfo::exists(file("v3\n" + stamp(pq) + "\n" + stamp(sdrResult))));
+        INFO("an SDR video alone: the v3 key of before");
+        greyIn(RecentPreviews::Make(sdr), 190, 192);
+        CHECK(QFileInfo::exists(file("v3\n" + stamp(sdr) + "\n")));
+    }
+    {
+        INFO("a file that cannot be opened reads no PNG of the v3 key: no line, no image, no retry");
+        const auto broken = d / "broken.mkv";
+        {
+            std::ofstream out(broken, std::ios::binary);
+            out << "not a video";
+        }
+        const QString png = file("v3\n" + stamp(Q(broken)) + "\n");
+        cached(png, Qt::red, "old");
+        const RecentPreviews::Preview p = RecentPreviews::Make(Q(broken));
+        CHECK(p.image.isNull());
+        CHECK(p.meta.isEmpty());
+        CHECK_FALSE(p.retry);
+    }
 }
 
 TEST_CASE("Stage cards name the recompute of a source now shown turned and of the long-side 4K cap", "[app][orientation][regression]") {

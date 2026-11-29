@@ -203,7 +203,7 @@ TEST_CASE("HDR probe cache decodes once per file and again after a new mtime", "
     { VideoDecoder a(fresh, VideoDecoder::Probe()); }
     { VideoDecoder b(fresh, VideoDecoder::Probe()); }
     CHECK(FirstFrameDecodes() == before + 2);
-    // a reader without the colour (the result check, thumbnails) never looks
+    // a reader without the colour (the result check, a thumbnail's frames - read with the colour of its probe, TC-3) never looks
     SetOld(fresh, std::chrono::minutes(60));
     VideoDecoder::Options off = VideoDecoder::Probe();
     off.colorProbe = false;
