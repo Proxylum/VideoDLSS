@@ -1343,7 +1343,7 @@ AppModel::StageCardState AppModel::cardState(const std::string& stage) const {
     if (!d) {
         // TASK-0076: the source's refusal is said once, under «Что получится» - a card gets a short line, not the whole paragraph
         st.state = sourceRefusalSaid()   ? SourceRefusedShortText()
-                   : colourStopSaid_      ? ColourStopShortText(colourStop_ != ColourStop::None ? colourStop_ : colourStopAll_, sourceInfo_.color)  // TASK-0079
+                   : colourStopSaid_      ? ColourStopShortText(colourStopSaidKind_, sourceInfo_.color)  // TASK-0079; TC-2: also the output's (a wide gamut into .avi)
                    : planError_.isEmpty() ? tr("—")
                                           : planError_;
         return st;
@@ -1438,6 +1438,9 @@ AppModel::StageCardState AppModel::cardState(const std::string& stage) const {
                     st.state = !o.rotate && o.hflip ? tr("пересчёт: источник теперь показывается отражённым")
                                : o.hflip            ? tr("пересчёт: источник теперь показывается повёрнутым и отражённым")
                                                     : tr("пересчёт: источник теперь показывается повёрнутым");
+                } else if (was.is_string() && now.is_string()) {  // TASK-0082 (HDR step TC-2): the same file read in another colour
+                    if (const QString colour = ColourReadingChangeText(was.get<std::string>(), now.get<std::string>()); !colour.isEmpty())
+                        st.state = tr("пересчёт: %1").arg(colour);
                 }
             }
         } else if (d->kind == "forced") {

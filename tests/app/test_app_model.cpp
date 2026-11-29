@@ -9060,11 +9060,14 @@ TEST_CASE("The main window's menu item that builds the scrubbing proxies says in
     plain.width = 48;
     plain.height = 32;
     const auto ffv1 = WriteClip(d / "plain.mkv", plain);
-    ClipSpec pqSpec = plain;  // TASK-0079: an HDR source decodes, its processing waits - the advice is a passthrough in HEVC
+    ClipSpec pqSpec = plain;  // TASK-0079; TC-2: an HDR source decodes and processes (into SDR) - the advice is a run, as of SDR
     pqSpec.pixFmt = "yuv420p10le";
     pqSpec.color = RawTags{9, 9, 16, 1, 0};
     const auto pq = WriteClip(d / "pq.mkv", pqSpec);
     const auto [pqSource, pqPasses] = ProxyProject(d, pq, result, "pq_source");
+    ClipSpec p3Spec = pqSpec;  // TC-2: a P3 master - its processing waits (ProcessStopOf): the advice is a passthrough in HEVC
+    p3Spec.color = RawTags{9, 12, 16, 1, 0};
+    const auto [p3Source, p3Passes] = ProxyProject(d, WriteClip(d / "p3.mkv", p3Spec), result, "p3_source");
     ClipSpec dvSpec = plain;  // a Dolby Vision IPT base: nothing writes it - no advice
     DoviConf p5;
     p5.profile = 5;
@@ -9104,7 +9107,8 @@ TEST_CASE("The main window's menu item that builds the scrubbing proxies says in
     CHECK_FALSE(boxes.texts.join("").contains(QString::fromUtf8("Кодирование")));
     CHECK(shownAfterBuild(ffv1Source) == QStringList{resultWhy + advice});  // the result alone: the source decodes - a run can write it again
     CHECK(shownAfterBuild(dvSource) == QStringList{resultWhy});
-    CHECK(shownAfterBuild(pqSource) ==
+    CHECK(shownAfterBuild(pqSource) == QStringList{resultWhy + advice});
+    CHECK(shownAfterBuild(p3Source) ==
           QStringList{resultWhy + QString::fromUtf8("\nРезультат можно записать заново в HEVC: выберите кодек в карточке «Кодирование», выключите все стадии и "
                                                     "нажмите «Обработать · только кодирование».")});
     CHECK(boxes.texts.join("").contains(QString::fromUtf8("«Кодирование»")));
@@ -11163,11 +11167,54 @@ TEST_CASE("Colour row texts: what cannot be read right, HDR10 only of BT.2020, n
     REQUIRE(assumed.iptAssumed);
     CHECK(ColourStopText(ColourStop::DolbyVisionIpt, assumed).contains(QString::fromUtf8("база не распознана, а матрица и кривая не указаны — принята база IPT")));
     CHECK_FALSE(ColourStopText(ColourStop::DolbyVisionIpt, assumed).contains(QString::fromUtf8("с базой IPT не поддерживается")));
-    // every encode note has its Russian text (the integration tests tie these keys to the core's notes: HasKey)
+    // every encode note has its Russian text (the integration tests tie these keys to the core's notes: HasKey); TC-2 (A5): and every
+    // note of processing, of the inputs of a stage off, of a result written as it is or into a container without tags
     for (const char* key : {"encode.tags_filled", "encode.hdr_8bit", "encode.range_lost", "encode.mdcv_lost", "encode.mdcv_unfit", "encode.mdcv_invalid",
-                            "encode.cll_invalid", "encode.no_amve", "encode.unchecked", "encode.records_dropped"}) {
+                            "encode.cll_invalid", "encode.no_amve", "encode.unchecked", "encode.records_dropped", "convert.to_sdr",
+                            "convert.above_1000", "convert.twelve_bit", "convert.full_range", "convert.nr_curve_not_applied",
+                            "convert.guide_unlabelled", "convert.scenes_before", "encode.as_is", "encode.untagged_matrix"}) {
         INFO(key);
-        CHECK(PlanNoteText(log, PlanNote{key, "warning", "encode", "english"}) != QString("english"));
+        const std::string scope = std::string(key).rfind("convert.", 0) == 0 ? "convert" : "encode";
+        CHECK(PlanNoteText(log, PlanNote{key, "warning", scope, "english"}) != QString("english"));
+        CHECK_FALSE(PlanNoteText(log, PlanNote{key, "warning", scope, "english"}).isEmpty());
+    }
+    {  // TC-2: the texts that follow the source - PQ of a 4000-nit master, 12 bits; HLG; wide gamut and log written as they are
+        const SourceColor pq = of(RawTags{9, 9, 16, 1, 0}, "420", [](ColourLayers& in) {
+            in.containerRecords.cll = Cll{4000, 400};
+            in.containerRecords.mdcv = Mdcv{};
+            in.containerRecords.mdcv->maxLum = {4000, 1};
+            in.containerRecords.mdcv->hasLuminance = true;
+        });
+        auto text = [](const SourceColor& c, const char* key, const std::string& english = "english") {
+            return PlanNoteText(c, PlanNote{key, "note", std::string(key).rfind("convert.", 0) == 0 ? "convert" : "encode", english});
+        };
+        CHECK(text(pq, "convert.to_sdr") == QString::fromUtf8("Результат — SDR BT.709 из HDR PQ (BT.2390, пик 1000 нит, белый 203 нит), с тегами BT.709 и "
+                                                              "диапазоном источника; без стадий — как есть, с HDR"));
+        CHECK(text(of(RawTags{9, 9, 18, 1, 0}), "convert.to_sdr").startsWith(QString::fromUtf8("Результат — SDR BT.709 из HDR HLG (BT.2390")));
+        CHECK(text(pq, "convert.above_1000") == QString::fromUtf8("Источник ярче 1000 нит (мастеринг до 4000 нит, MaxCLL 4000): перевод в SDR берёт пик "
+                                                                  "1000 нит — блики ярче станут белыми"));
+        const SourceColor cll = of(RawTags{9, 9, 16, 1, 0}, "420", [](ColourLayers& in) { in.containerRecords.cll = Cll{1001, 400}; });
+        CHECK(text(cll, "convert.above_1000").startsWith(QString::fromUtf8("Источник ярче 1000 нит (MaxCLL 1001): ")));
+        SourceColor twelve = pq;
+        twelve.bitDepth = 12;
+        CHECK(text(twelve, "convert.twelve_bit") == QString::fromUtf8("Источник в 12 бит: пассы (EXR half) хранят около 11 бит"));
+        CHECK(text(pq, "convert.full_range").startsWith(QString::fromUtf8("Полный диапазон источника: обработка его сохраняет")));
+        CHECK(text(pq, "convert.nr_curve_not_applied") ==
+              QString::fromUtf8("Улучшение: входная кривая не применяется — на вход приходят кадры SDR BT.709 из HDR"));
+        // the guide named as the core's text starts (ProcessRunner's CheckInputsColour), its stage as the cards say it
+        const std::string unlabelled = " carries no label of the source's colour (an earlier version's or imported): if it was made from this source, ...";
+        CHECK(text(pq, "convert.guide_unlabelled", "depth_dlss" + unlabelled)
+                  .startsWith(QString::fromUtf8("Пасс depth_dlss (стадия «Глубина») без метки цвета источника (из прежней версии или импортирован)")));
+        CHECK(text(pq, "convert.guide_unlabelled", "mv_dlss" + unlabelled).startsWith(QString::fromUtf8("Пасс mv_dlss (стадия «Векторы движения») без метки")));
+        CHECK(text(pq, "convert.guide_unlabelled").startsWith(QString::fromUtf8("Пасс глубины или векторов движения без метки")));  // no pass to name
+        CHECK(text(pq, "convert.scenes_before").endsWith(QString::fromUtf8("включите стадию «Склейки», чтобы найти склейки заново")));
+        // as it is: with its HDR only of PQ / HLG (ред. №22)
+        CHECK(text(pq, "encode.as_is") == QString::fromUtf8("Цветового пасса нет: ролик пишется как есть, с HDR"));
+        CHECK(text(of(RawTags{9, 9, 14, 1, 0}), "encode.as_is") == QString::fromUtf8("Цветового пасса нет: ролик пишется как есть, с его тегами цвета"));
+        CHECK(text(log, "encode.as_is") == QString::fromUtf8("Цветового пасса нет: ролик пишется как есть, с его тегами цвета"));
+        CHECK(text(pq, "encode.untagged_matrix")
+                  .startsWith(QString::fromUtf8("Этот контейнер не хранит теги цвета: плееры возьмут матрицу по высоте кадра (BT.601 ниже 720 строк), а "
+                                                "результат — BT.709")));
     }
     CHECK(PlanNoteText(log, PlanNote{"encode.mdcv_unfit", "warning", "encode", ""}).endsWith(QString::fromUtf8("они не перенесутся")));
     CHECK(PlanNoteText(log, PlanNote{"encode.mdcv_invalid", "warning", "encode", ""}).contains(QString::fromUtf8("минимальная яркость ниже 0")));
@@ -11327,42 +11374,163 @@ QPushButton* ButtonStarting(QWidget& w, const QString& text) {
 }
 }  // namespace
 
-TEST_CASE("A stopped HDR source gives a Russian plan error and turns off Process, the stage run and the preview", "[app][hdr]") {
+// TASK-0082 (HDR step TC-2, A2): PQ under BT.2020 processes into SDR BT.709 - no stop, the runs and the preview on, the plan's note says
+// what the result is
+TEST_CASE("A PQ source with bicubic processes: no error, runs enabled, the SDR note shown", "[app][hdr]") {
     App();
-    const auto d = Dir("hdr_stop");
+    const auto d = Dir("hdr_process");
     AppModel model(true);
     model.openVideo(Q(PqClip(d, "pq.mkv", RawTags{9, 9, 16, 1, 0})));
     for (const char* s : {"depth", "flow", "nr", "fg", "scenes"}) model.setStageEnabled(s, false);
     model.setStageEnabled("upscale", true);
     model.setStageParams("upscale", {{"backend", "bicubic"}});
     model.refreshPlan();
-    CHECK(model.colourStop() == ColourStop::None);  // TC-2: PQ processes
-    CHECK(model.colourStopSaid());
-    CHECK(model.planError().startsWith(QString::fromUtf8("Обработка ролика HDR (PQ) появится в следующей версии")));
-    CHECK(model.planError().contains(QString::fromUtf8("«Обработать» без стадий («только кодирование») запишет ролик как есть, с HDR")));
+    CHECK(model.colourStop() == ColourStop::None);
+    CHECK(model.colourStopAll() == ColourStop::None);
+    CHECK_FALSE(model.colourStopSaid());
+    CHECK(model.planError().isEmpty());
+    const QString toSdr = QString::fromUtf8("Результат — SDR BT.709 из HDR PQ (BT.2390, пик 1000 нит, белый 203 нит), с тегами BT.709 и диапазоном "
+                                            "источника; без стадий — как есть, с HDR");
+    CHECK(model.planNotes().contains(toSdr));
+    for (const QString& n : model.planNotes()) CHECK_FALSE(n.startsWith(QString::fromUtf8("Цветового пасса нет")));  // a colour pass: no as-is
     TaskQueue queue;
     ProjectPanel panel(model, queue);
     panel.refresh();
     QPushButton* process = ButtonStarting(panel, QString::fromUtf8("Обработать"));
     REQUIRE(process);
-    CHECK_FALSE(process->isEnabled());
-    CHECK(process->text() == QString::fromUtf8("Обработать"));
-    QPushButton* run = ButtonStarting(panel, QString::fromUtf8("Запустить отдельно"));
-    REQUIRE(run);
-    CHECK_FALSE(run->isEnabled());
-    for (QPushButton* b : RunAloneButtons(panel)) CHECK_FALSE(b->isEnabled());
-    StageCard* upscale = CardOf(panel, "upscale");
-    REQUIRE(upscale);
-    emit upscale->runRequested("upscale");  // a press that came before the refresh: nothing queued
-    CHECK_FALSE(queue.mainBusy());
-    CHECK(model.cardState("upscale").state == QString::fromUtf8("обработка HDR — в следующей версии"));
+    CHECK(process->isEnabled());
+    CHECK(process->text() == QString::fromUtf8("Обработать · 1 стадия"));
+    auto* notes = panel.findChild<QLabel*>("outNotes");
+    REQUIRE(notes);
+    CHECK_FALSE(notes->isHidden());
+    CHECK(notes->text().contains(QString::fromUtf8("SDR BT.709 из HDR")));
+    const std::vector<QPushButton*> runs = RunAloneButtons(panel);
+    CHECK(runs.size() >= 4);
+    for (QPushButton* b : runs) {
+        CHECK(b->isEnabled());
+        CHECK(b->toolTip().startsWith(QString::fromUtf8("Только эта стадия")));
+    }
+    CHECK(model.cardState("upscale").state == QString::fromUtf8("будет посчитано"));
+    CHECK(EncodeStateOf(panel).contains(QString::fromUtf8("обновится")));
     PreviewRunner runner(model, queue);
     const PreviewRunner::Availability preview = runner.availability({PreviewRunner::Kind::Frame, 0});
-    CHECK_FALSE(preview.ok);
-    CHECK(preview.text == QString::fromUtf8("Превью недоступно: обработка HDR — в следующей версии"));
+    CHECK(preview.text == QString::fromUtf8("Стадия «Улучшение» выключена"));  // past the colour block: NR's own gate
 }
 
-TEST_CASE("An HDR source with every stage off can be passed through but no stage card runs; a plan note shows the soft label", "[app][hdr]") {
+// TASK-0082 (A3): the stops TC-2 keeps - another gamut, a matrix the reading has no Y'CbCr for (ICtCp, YCgCo), layers that disagree -
+// in the plan's words, and the source card's tooltip names the same stop ResolveColor takes (ProcessStopOf), not «SDR BT.709 из HDR»
+TEST_CASE("Other gamut, ICtCp and layers-differ stops speak Russian, and so does the source card's tooltip", "[app][hdr]") {
+    auto of = [](RawTags tags, std::string_view layout = "420", std::function<void(ColourLayers&)> more = {}) {
+        ColourLayers in;
+        in.stream = in.container = tags;
+        if (more) more(in);
+        return SourceColorOf(in, layout, "hevc");
+    };
+    const QString sdrLine = QString::fromUtf8("Обработка: SDR BT.709 из HDR");
+    const QString viewport = QString::fromUtf8("Вьюпорт пока показывает HDR без перевода — файл это не затрагивает");
+    const SourceColor p3 = of(RawTags{9, 12, 16, 1, 0});
+    REQUIRE(ProcessStopOf(p3) == ColourStop::OtherGamut);
+    const SourceColor ycgco = of(RawTags{8, 9, 16, 1, 0});  // D5: no Y'CbCr of this matrix off the legacy path - not a refusal of the source
+    REQUIRE(ProcessStopOf(ycgco) == ColourStop::Matrix);
+    REQUIRE(ycgco.refuseProcessing == ColourRefusal::None);
+    const SourceColor ictcp = of(RawTags{14, 9, 16, 1, 0});
+    REQUIRE(ProcessStopOf(ictcp) == ColourStop::Matrix);
+    const SourceColor split = of(RawTags{9, 9, 16, 1, 0}, "422", [](ColourLayers& in) {  // ProRes: the frame header SDR, colr PQ
+        FirstLookColor f;
+        f.how = FirstLook::Decode;
+        f.tags = RawTags{1, 1, 1, 1, 0};
+        in.first = f;
+    });
+    REQUIRE(ProcessStopOf(split) == ColourStop::LayersDiffer);
+    // the long text and the short line of each kind (no compiler warns of a kind without its case)
+    CHECK(ColourStopText(ColourStop::OtherGamut, p3) ==
+          QString::fromUtf8("HDR (PQ) с охватом Display P3: перевод в SDR умеет только BT.2020 и BT.709 — обработка появится вместе с HDR-результатом. "
+                            "«Обработать» без стадий («только кодирование») запишет ролик как есть, с HDR"));
+    CHECK(ColourStopShortText(ColourStop::OtherGamut, p3) == QString::fromUtf8("обработка HDR с охватом Display P3 — в следующей версии"));
+    CHECK(ColourStopText(ColourStop::LayersDiffer, split) ==
+          QString::fromUtf8("Слои ролика размечены по-разному (первый кадр: SDR; параметры кодека: HDR (PQ)): обработка такого ролика не поддерживается. "
+                            "«Обработать» без стадий («только кодирование») запишет ролик как есть, с его тегами цвета"));
+    CHECK(ColourStopShortText(ColourStop::LayersDiffer, split) == QString::fromUtf8("обработка ролика с разной разметкой слоёв не поддерживается"));
+    CHECK(ColourStopText(ColourStop::Matrix, ycgco) ==
+          QString::fromUtf8("Матрица ycgco: обработка не поддерживается. «Обработать» без стадий («только кодирование») запишет ролик как есть, с HDR"));
+    CHECK(ColourStopShortText(ColourStop::Matrix, ictcp) == QString::fromUtf8("обработка этой матрицы не поддерживается"));
+    // the card's row and tooltip by the stop
+    QString tip;
+    CHECK(SourceColourText(p3, &tip) == QString::fromUtf8("HDR (PQ) · Display P3"));
+    CHECK(tip.contains(QString::fromUtf8("Перевод в SDR умеет только охваты BT.2020 и BT.709: обработка HDR с охватом Display P3 — в следующей версии; без "
+                                         "стадий («только кодирование») ролик пишется как есть, с HDR")));
+    CHECK_FALSE(tip.contains(sdrLine));
+    CHECK(tip.contains(viewport));
+    CHECK(SourceColourText(ycgco, &tip) == QString::fromUtf8("ycgco — обработка не поддерживается"));
+    CHECK(tip.contains(QString::fromUtf8("Обработка этой матрицы не поддерживается; без стадий («только кодирование») ролик пишется как есть, с HDR")));
+    CHECK_FALSE(tip.contains(sdrLine));
+    CHECK(SourceColourText(ictcp, &tip) == QString::fromUtf8("ICtCp (BT.2100) — обработка не поддерживается"));
+    CHECK_FALSE(tip.contains(sdrLine));
+    SourceColourText(split, &tip);
+    CHECK(tip.contains(QString::fromUtf8("Обработка ролика с разной разметкой слоёв не поддерживается; без стадий («только кодирование») ролик пишется как "
+                                         "есть, с его тегами цвета")));
+    CHECK_FALSE(tip.contains(sdrLine));
+    CHECK_FALSE(tip.contains(QString::fromUtf8("Обработка: коды как есть")));
+    CHECK_FALSE(tip.contains(viewport));  // an SDR class by its frame: no «HDR» said of the viewport
+    SourceColourText(of(RawTags{9, 9, 16, 1, 0}), &tip);  // what processes: SDR from HDR, the viewport line
+    CHECK(tip.contains(QString::fromUtf8("Обработка: SDR BT.709 из HDR (BT.2390, пик 1000 нит, белый 203 нит); без стадий — как есть, с HDR")));
+    CHECK(tip.contains(viewport));
+
+    // the GUI on a P3 master: the plan's error in these words, Process, the runs and the preview off; every stage off - passed through,
+    // the said stop cleared, the stop itself stands (the runs, the preview)
+    App();
+    const auto d = Dir("hdr_other_gamut");
+    AppModel model(true);
+    model.openVideo(Q(PqClip(d, "p3.mkv", RawTags{9, 12, 16, 1, 0})));
+    for (const char* s : {"depth", "flow", "nr", "fg", "scenes"}) model.setStageEnabled(s, false);
+    model.setStageEnabled("upscale", true);
+    model.setStageParams("upscale", {{"backend", "bicubic"}});
+    model.refreshPlan();
+    CHECK(model.colourStop() == ColourStop::OtherGamut);
+    CHECK(model.colourStopSaid());
+    CHECK(model.colourStopSaidKind() == ColourStop::OtherGamut);
+    CHECK(model.planError() == ColourStopText(ColourStop::OtherGamut, model.sourceInfo().color));
+    CHECK(model.planError().startsWith(QString::fromUtf8("HDR (PQ) с охватом Display P3: перевод в SDR умеет только BT.2020 и BT.709")));
+    const QString shortLine = QString::fromUtf8("обработка HDR с охватом Display P3 — в следующей версии");
+    CHECK(model.cardState("upscale").state == shortLine);
+    TaskQueue queue;
+    {
+        ProjectPanel panel(model, queue);
+        panel.refresh();
+        QPushButton* process = ButtonStarting(panel, QString::fromUtf8("Обработать"));
+        REQUIRE(process);
+        CHECK_FALSE(process->isEnabled());
+        CHECK(process->text() == QString::fromUtf8("Обработать"));
+        CHECK(EncodeStateOf(panel) == shortLine);
+        CHECK_FALSE(RunAloneButtons(panel).empty());
+        for (QPushButton* b : RunAloneButtons(panel)) {
+            CHECK_FALSE(b->isEnabled());
+            CHECK(b->toolTip().startsWith(QString::fromUtf8("Не запустить: HDR (PQ) с охватом Display P3")));
+        }
+        StageCard* upscale = CardOf(panel, "upscale");
+        REQUIRE(upscale);
+        emit upscale->runRequested("upscale");  // a press that came before the refresh: nothing queued
+        CHECK_FALSE(queue.mainBusy());
+    }
+    PreviewRunner runner(model, queue);
+    CHECK(runner.availability({PreviewRunner::Kind::Frame, 0}).text == QString::fromUtf8("Превью недоступно: ") + shortLine);
+    model.setStageEnabled("upscale", false);
+    model.refreshPlan();
+    CHECK(model.planError().isEmpty());
+    CHECK_FALSE(model.colourStopSaid());
+    CHECK(model.colourStopSaidKind() == ColourStop::None);
+    CHECK(model.colourStop() == ColourStop::OtherGamut);
+    ProjectPanel panel(model, queue);
+    panel.refresh();
+    QPushButton* process = ButtonStarting(panel, QString::fromUtf8("Обработать"));
+    REQUIRE(process);
+    CHECK(process->isEnabled());
+    CHECK(process->text() == QString::fromUtf8("Обработать · только кодирование"));
+    for (QPushButton* b : RunAloneButtons(panel)) CHECK_FALSE(b->isEnabled());
+    CHECK(runner.availability({PreviewRunner::Kind::Frame, 0}).text == QString::fromUtf8("Превью недоступно: ") + shortLine);
+}
+
+TEST_CASE("An HDR source with every stage off is passed through and its stage cards run; a plan note shows the soft label", "[app][hdr]") {
     App();
     const auto d = Dir("hdr_passthrough");
     AppModel model(true);
@@ -11375,6 +11543,10 @@ TEST_CASE("An HDR source with every stage off can be passed through but no stage
     const QStringList notes = model.planNotes();
     CHECK(notes.contains(QString::fromUtf8("Матрица или охват не указаны — принят BT.2020")));
     CHECK(notes.contains(QString::fromUtf8("Неуказанные теги цвета записываются как BT.2020, чтобы плееры узнали HDR")));
+    for (const QString& n : notes) {  // passed through as it is: nothing of SDR from HDR, no as-is (no stage on)
+        CHECK_FALSE(n.contains(QString::fromUtf8("SDR BT.709 из HDR")));
+        CHECK_FALSE(n.startsWith(QString::fromUtf8("Цветового пасса нет")));
+    }
     TaskQueue queue;
     ProjectPanel panel(model, queue);
     panel.refresh();
@@ -11386,19 +11558,16 @@ TEST_CASE("An HDR source with every stage off can be passed through but no stage
     REQUIRE(label);
     CHECK_FALSE(label->isHidden());
     CHECK(label->text().contains(QString::fromUtf8("принят BT.2020")));
-    QPushButton* run = ButtonStarting(panel, QString::fromUtf8("Запустить отдельно"));
-    REQUIRE(run);
-    CHECK_FALSE(run->isEnabled());
-    CHECK(run->toolTip().contains(QString::fromUtf8("Обработка ролика HDR (PQ) появится в следующей версии")));
-    StageCard* upscale = CardOf(panel, "upscale");  // the plan is clean, the stop stands: a press before the refresh queues nothing
-    REQUIRE(upscale);
-    emit upscale->runRequested("upscale");
-    CHECK_FALSE(queue.mainBusy());
+    CHECK_FALSE(RunAloneButtons(panel).empty());
+    for (QPushButton* b : RunAloneButtons(panel)) {  // TC-2: a stage of a PQ source runs alone too
+        CHECK(b->isEnabled());
+        CHECK(b->toolTip().startsWith(QString::fromUtf8("Только эта стадия")));
+    }
     CHECK(EncodeStateOf(panel).contains(QString::fromUtf8("обновится")));  // the encode card: the run is on
     PreviewRunner runner(model, queue);
     const PreviewRunner::Availability preview = runner.availability({PreviewRunner::Kind::Frame, 0});
     CHECK_FALSE(preview.ok);
-    CHECK(preview.text == QString::fromUtf8("Превью недоступно: обработка HDR — в следующей версии"));
+    CHECK(preview.text == QString::fromUtf8("Стадия «Улучшение» выключена"));  // NR's own gate, no colour block
     // an SDR source: no notes, the label hidden, the run on
     AppModel sdr(true);
     sdr.openVideo(Q(PqClip(d, "sdr.mkv", RawTags{1, 1, 1, 1, 0})));
@@ -11413,38 +11582,131 @@ TEST_CASE("An HDR source with every stage off can be passed through but no stage
     for (QPushButton* b : RunAloneButtons(sdrPanel)) CHECK(b->isEnabled());
 }
 
-TEST_CASE("A wide gamut SDR source is stopped in its own words: no HDR promised, its filled tags named", "[app][hdr]") {
+// TASK-0082 (A6): wide gamut SDR processes as its codes under its tags - no stop, no SDR from HDR, the tooltip says it; into a container
+// without colour tags it is refused before any stage, and the cards say the output's refusal (the said kind - not the source's stop)
+TEST_CASE("A wide-gamut source processes as codes with its tooltip", "[app][hdr]") {
     App();
     const auto d = Dir("hdr_wide");
+    const auto wide = PqClip(d, "wide.mkv", RawTags{9, 9, 2, 1, 0});  // BT.2020 without a curve: BT.709's filled
+    auto bicubic = [](AppModel& m) {
+        for (const char* s : {"depth", "flow", "nr", "fg", "scenes"}) m.setStageEnabled(s, false);
+        m.setStageEnabled("upscale", true);
+        m.setStageParams("upscale", {{"backend", "bicubic"}});
+        m.refreshPlan();
+    };
     AppModel model(true);
-    model.openVideo(Q(PqClip(d, "wide.mkv", RawTags{9, 9, 2, 1, 0})));  // BT.2020 without a curve: BT.709's filled
-    for (const char* s : {"depth", "flow", "nr", "fg", "scenes"}) model.setStageEnabled(s, false);
-    model.setStageEnabled("upscale", true);
-    model.setStageParams("upscale", {{"backend", "bicubic"}});
-    model.refreshPlan();
-    CHECK(model.colourStop() == ColourStop::None);  // TC-2: wide gamut processes as its codes
-    CHECK(model.planError().startsWith(QString::fromUtf8("Обработка ролика BT.2020 SDR появится в следующей версии")));
-    CHECK(model.planError().contains(QString::fromUtf8("запишет ролик как есть, с его тегами цвета")));
-    CHECK_FALSE(model.planError().contains(QString::fromUtf8("HDR")));
-    TaskQueue queue;
-    PreviewRunner runner(model, queue);
-    CHECK(runner.availability({PreviewRunner::Kind::Frame, 0}).text == QString::fromUtf8("Превью недоступно: обработка широкого охвата — в следующей версии"));
-    model.setStageEnabled("upscale", false);
-    model.refreshPlan();
-    CHECK_FALSE(model.colourStopSaid());  // the plan clean again: the said stop cleared, the stop itself stands
-    CHECK(model.colourStopSaidKind() == ColourStop::None);
+    model.openVideo(Q(wide));
+    bicubic(model);
     CHECK(model.colourStop() == ColourStop::None);
+    CHECK(model.colourStopAll() == ColourStop::None);
+    CHECK_FALSE(model.colourStopSaid());
     CHECK(model.planError().isEmpty());
-    ProjectPanel panel(model, queue);
-    panel.refresh();
-    QPushButton* process = ButtonStarting(panel, QString::fromUtf8("Обработать"));
-    REQUIRE(process);
-    CHECK(process->isEnabled());
-    CHECK(process->text() == QString::fromUtf8("Обработать · только кодирование"));
     CHECK(model.planNotes().contains(QString::fromUtf8("Неуказанные теги цвета записываются по классу источника: матрица bt2020nc, охват bt2020, кривая bt709")));
+    for (const QString& n : model.planNotes()) {
+        CHECK_FALSE(n.contains(QString::fromUtf8("SDR BT.709 из HDR")));
+        CHECK_FALSE(n.contains(QString::fromUtf8("HDR")));  // no HDR promised of an SDR grade
+    }
+    TaskQueue queue;
+    {
+        ProjectPanel panel(model, queue);
+        panel.refresh();
+        QPushButton* process = ButtonStarting(panel, QString::fromUtf8("Обработать"));
+        REQUIRE(process);
+        CHECK(process->isEnabled());
+        CHECK(process->text() == QString::fromUtf8("Обработать · 1 стадия"));
+        CHECK_FALSE(RunAloneButtons(panel).empty());
+        for (QPushButton* b : RunAloneButtons(panel)) CHECK(b->isEnabled());
+    }
+    CHECK(model.cardState("upscale").state == QString::fromUtf8("будет посчитано"));
+    PreviewRunner runner(model, queue);
+    CHECK(runner.availability({PreviewRunner::Kind::Frame, 0}).text == QString::fromUtf8("Стадия «Улучшение» выключена"));
     QString tip;
-    SourceColourText(model.sourceInfo().color, &tip);
+    CHECK(SourceColourText(model.sourceInfo().color, &tip) == QString::fromUtf8("BT.2020 SDR"));
     CHECK(tip.contains(QString::fromUtf8("Обработка: коды как есть, под тегами источника")));
+    CHECK_FALSE(tip.contains(QString::fromUtf8("SDR BT.709 из HDR")));
+    CHECK_FALSE(tip.contains(QString::fromUtf8("Вьюпорт пока показывает HDR")));
+    // into AVI: refused by Prepare before any stage (I31) - every card says the container, as the encode card does
+    Project p = Project::Create(wide, d / "passes_avi");
+    p.resultVideo = d / "wide_result.avi";
+    p.Save(d / "avi.dlssvid.json");
+    AppModel avi(true);
+    avi.openProject(Q(d / "avi.dlssvid.json"));
+    bicubic(avi);
+    CHECK(avi.colourStop() == ColourStop::None);
+    CHECK(avi.colourStopAll() == ColourStop::None);
+    CHECK(avi.colourStopSaid());
+    CHECK(avi.colourStopSaidKind() == ColourStop::NoContainerTags);
+    CHECK(avi.planError().startsWith(QString::fromUtf8("Этот контейнер не хранит теги цвета: ролик BT.2020 SDR пишется только в .mp4, .mov или .mkv")));
+    CHECK(avi.cardState("upscale").state == QString::fromUtf8("контейнер не хранит теги цвета"));
+    ProjectPanel aviPanel(avi, queue);
+    aviPanel.refresh();
+    CHECK(EncodeStateOf(aviPanel) == QString::fromUtf8("контейнер не хранит теги цвета"));
+}
+
+// TASK-0082 (A4): a pass of the same file read in another colour (made before TC-2: labelled by the layout alone) - the stage card and the
+// NR preview say so, not «другой исходник» / «входы пересчитаны»; another layout or turn is still said as before
+TEST_CASE("The card and the NR preview name a changed colour reading", "[app][hdr]") {
+    // the NR preview's key: its colour pass remade under the new label changes the inputs too - the colour reading is named first
+    auto key = [](const char* label, const char* input) {
+        return std::string(R"({"inputs":{"color_sr":")") + input + R"("},"masks":{},"params":{"intensity":1},"source_format":")" + label +
+               R"(","tool":{"dll":"d1"}})";
+    };
+    const QString hdr = QString::fromUtf8("изменилось чтение цвета HDR-источника");
+    const QString other = QString::fromUtf8("изменилось чтение цвета источника");
+    const QString inputs = QString::fromUtf8("входы пересчитаны");
+    NrPreviewJob shown, now;
+    shown.keyJson = key("yuv420p10", "a");
+    now.keyJson = key("yuv420p10+c.pq.sdr1", "b");
+    CHECK(NrPreviewStaleReason(shown, now, false) == hdr);
+    now.keyJson = key("yuv420p10+c.pq.sdr1", "a");  // the label alone
+    CHECK(NrPreviewStaleReason(shown, now, false) == hdr);
+    now.keyJson = key("yuv420p10+c.2020", "b");  // wide gamut, log: no «HDR»
+    CHECK(NrPreviewStaleReason(shown, now, false) == other);
+    now.keyJson = key("yuv420p10+c.log", "b");
+    CHECK(NrPreviewStaleReason(shown, now, false) == other);
+    shown.keyJson = key("yuv420p10+c.pq.sdr1", "a");  // PQ read as HLG now: HDR on both sides
+    now.keyJson = key("yuv420p10+c.hlg.sdr1", "b");
+    CHECK(NrPreviewStaleReason(shown, now, false) == hdr);
+    shown.keyJson = key("yuv420p", "a");  // the 8-bit layout of a pass without a label: another source's
+    now.keyJson = key("yuv420p10+c.pq.sdr1", "b");
+    CHECK(NrPreviewStaleReason(shown, now, false) == inputs);
+    shown.keyJson = key("yuv420p10", "a");  // turned as well
+    now.keyJson = key("yuv420p10+r90+c.pq.sdr1", "b");
+    CHECK(NrPreviewStaleReason(shown, now, false) == inputs);
+    now.keyJson = key("yuv420p10", "b");  // the same reading, other inputs
+    CHECK(NrPreviewStaleReason(shown, now, false) == inputs);
+
+    // the stage card: a PQ project whose depth the build before made (its label without the guide token)
+    App();
+    const auto d = Dir("colour_reading_cards");
+    Project p = Project::Create(PqClip(d, "pq.mkv", RawTags{9, 9, 16, 1, 0}), d / "passes");
+    for (auto& st : p.stages) {
+        st.enabled = st.name == "depth";
+        if (st.name == "depth") st.params["backend"] = "stub";
+    }
+    p.resultVideo = d / "result.mkv";
+    p.codec = "ffv1";
+    p.Save(d / "proj.dlssvid.json");
+    std::string out;
+    REQUIRE(Subprocess::Run({DLSSVID_CLI_PATH, "process", "--project", (d / "proj.dlssvid.json").string(), "--warp", "--disable-unavailable"}, &out) == 0);
+    auto relabel = [&](const std::string& label) {
+        Manifest m = Manifest::Load(d / "passes" / "depth_dlss");
+        m.sourceFormat = label;
+        m.fingerprint = ComputeFingerprint("depth", m.sourceHash, m.paramsCanonical, m.inputs, ToolInfo::FromJson(m.tool), label).value;
+        m.Save(d / "passes" / "depth_dlss");
+    };
+    auto depthCard = [&] {
+        AppModel model(true);
+        model.openProject(Q(d / "proj.dlssvid.json"));
+        model.refreshPlan();
+        return model.cardState("depth").state;
+    };
+    REQUIRE(Manifest::Load(d / "passes" / "depth_dlss").sourceFormat == "yuv420p10+g.pq.sdr1");
+    CHECK(depthCard() == QString::fromUtf8("переиспользуется"));
+    relabel("yuv420p10");
+    CHECK(depthCard() == QString::fromUtf8("пересчёт: ") + hdr);
+    relabel("yuv420p");  // the layout differs too: another source, as before TC-2
+    CHECK(depthCard() == QString::fromUtf8("другой исходник"));
 }
 
 TEST_CASE("The encode card names the reason a plan was refused: a container without colour tags, a Dolby Vision IPT base", "[app][hdr]") {

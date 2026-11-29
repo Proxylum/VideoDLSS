@@ -549,7 +549,7 @@ void CheckInputsColour(const RunContext& ctx, const std::string& name, const nlo
         if (input.rfind("depth_", 0) != 0 && input.rfind("mv_", 0) != 0) continue;  // colour passes: their stage is on; the masks: the user's
         // fg lists the guides whatever its backend (its fingerprints keep them); only DLSS-G reads them (UsesGuides)
         if (name == "fg" && Get<std::string>(p, "backend", "dlssg") != "dlssg") continue;
-        if (m.sourceFormat.empty()) {
+        if (m.sourceFormat.empty()) {  // the text starts with the pass: the GUI names it from there (ColourText's PlanNoteText)
             note("convert.guide_unlabelled", input + " carries no label of the source's colour (an earlier version's or imported): if it was made from this source, "
                                              "switch the stage " + StageForPass(input) + " on to remake it from the picture the stages read now");
             continue;

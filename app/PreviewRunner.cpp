@@ -887,6 +887,14 @@ QString NrPreviewStaleReason(const NrPreviewJob& shown, const NrPreviewJob& now,
     for (const auto& d : now.gate.dropped) dropsMore = dropsMore || std::find(shown.gate.dropped.begin(), shown.gate.dropped.end(), d) == shown.gate.dropped.end();
     if (differs("params")) return Tr("настройки изменились");
     if (dropsMore) return Tr("этапы до улучшения нужно пересчитать");
+    // TASK-0082 (HDR step TC-2): the source read in another colour - before «входы пересчитаны»: its colour pass, remade under the new
+    // label, changes the inputs too
+    auto label = [](const nlohmann::json& j) {
+        const auto it = j.find("source_format");
+        return it != j.end() && it->is_string() ? it->get<std::string>() : std::string();
+    };
+    if (differs("source_format"))
+        if (const QString colour = ColourReadingChangeText(label(a), label(b)); !colour.isEmpty()) return colour;
     if (differs("inputs") || differs("source") || differs("source_format")) return Tr("входы пересчитаны");
     if (differs("masks")) return Tr("маски изменились");
     if (a.is_object() && b.is_object() && a.value("tool", nlohmann::json()).value("dll", std::string()) != b.value("tool", nlohmann::json()).value("dll", std::string()))

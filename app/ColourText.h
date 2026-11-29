@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QString>
+#include <string_view>
 
 #include "convert/ColorPlan.h"
 #include "io/SourceColor.h"
@@ -20,7 +21,12 @@ QString ColourNoteText(const SourceColor& colour, const ColourNote& note);
 // a card or a button.
 QString ColourStopText(ColourStop stop, const SourceColor& colour);
 QString ColourStopShortText(ColourStop stop, const SourceColor& colour);
-// A note of the plan (PlanNote: the source's by ColourNoteText, the encoding's by its key) in Russian.
+// A note of the plan (PlanNote: the source's by ColourNoteText, the encoding's and - TC-2 - processing's by its key) in Russian.
 QString PlanNoteText(const SourceColor& colour, const PlanNote& note);
+// TASK-0082 (HDR step TC-2): why a pass of this source is recomputed when its label (source_format) differs from the plan's by the colour
+// token alone - the layout and the turn the same («yuv420p10» of a pass made before TC-2 against «yuv420p10+c.pq.sdr1»): «изменилось
+// чтение цвета HDR-источника» (a PQ / HLG token on either side), «изменилось чтение цвета источника» (wide gamut, log). Empty when the
+// tokens are the same or the layout or the turn differ too (another source; a turn says itself).
+QString ColourReadingChangeText(std::string_view was, std::string_view now);
 
 }  // namespace dlssvid

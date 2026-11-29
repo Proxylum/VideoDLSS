@@ -396,7 +396,9 @@ QString MainWindow::resultRewriteAdvice(const std::string& name, const DecodeSup
         return {};
     const SourceColor& colour = model_.sourceInfo().color;          // TASK-0079: what can write such a source again
     if (colour.refuseAll != ColourRefusal::None) return {};        // nothing writes it (a Dolby Vision IPT base, RGB HDR)
-    if (!colour.legacyPath)  // its processing is stopped: passed through, in HEVC (H.264 is 8 bits: HDR in steps)
+    // its processing is stopped (TC-2: another gamut, ICtCp, layers that disagree - ResolveColor's rule): passed through, in HEVC (H.264
+    // is 8 bits: HDR in steps); a source that processes (SDR, PQ / HLG into SDR, wide gamut and log as codes) is processed again
+    if (ProcessStopOf(colour) != ColourStop::None)
         return "\n" + tr("Результат можно записать заново в HEVC: выберите кодек в карточке «Кодирование», выключите все стадии и нажмите «Обработать · "
                          "только кодирование».");
     return "\n" + tr("Результат можно записать заново в H.264 или HEVC: выберите кодек в карточке «Кодирование» и нажмите «Обработать».");
