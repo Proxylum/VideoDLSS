@@ -4,10 +4,12 @@
 #include <filesystem>
 #include <functional>
 #include <optional>
+#include <ostream>
 #include <string>
 #include <vector>
 
 #include "io/SourceColor.h"
+#include "passes/Manifest.h"
 #include "pipeline/Frame.h"
 
 namespace dlssvid::test {
@@ -174,5 +176,81 @@ std::string ShorterFrameTemporalUnit(const std::string& unit, int rows);
 std::string NarrowerFrameTemporalUnit(const std::string& unit, int columns);
 // the frame size an IVF file's header says (what the demuxer reports before any frame)
 void SetIvfFrameSize(const std::filesystem::path& ivf, uint16_t width, uint16_t height);
+
+// ---- TASK-0082 (HDR step TC-2): HDR clips of exact codes and what a test reads back (the reference light: HdrReference.h) ----
+
+RawTags Tags(int m, int p, int t, int range = 1);  // matrix, primaries, transfer (AVCOL_* values); range 1 (limited) unless said
+// The mastering display of an HDR10 master: BT.2020 primaries, D65, 0.0001 .. maxNits cd/m2 - in MP4 / MOV's units (1/50000, 1/10000):
+// exact through mdcv (Matroska stores floats: compare its read-back within their rounding)
+Mdcv Mastering(int maxNits);
+Mdcv Mastering1000();  // Mastering(1000)
+// TB-2's clips (TASK-0079): 64x48, `frames` frames - the smallest a stage takes; FFV1 10-bit 4:2:0 unless said
+ClipSpec Small(const char* codec = "ffv1", const char* pixFmt = "yuv420p10le", int frames = 4);
+// PQ in FFV1: Small() tagged `tags` (BT.2020 PQ by default) with `hdr` - the spec, and that clip of SyntheticFrame written to dir / name
+ClipSpec PqFfv1Spec(const ClipHdr& hdr = {}, RawTags tags = Tags(9, 9, 16));
+std::filesystem::path PqFfv1(const std::filesystem::path& dir, const char* name, ClipHdr hdr = {}, RawTags tags = Tags(9, 9, 16));
+// HLG the camera's way: ProRes 4:2:2 10-bit whose colr says 9/9/14 (BT.2020 SDR) and whose frame headers say 9/9/18, with mastering 1000,
+// a light level and amve - the spec, and that clip of SyntheticFrame written to dir / name (a MOV)
+ClipSpec HlgProResSpec();
+std::filesystem::path HlgProRes(const std::filesystem::path& dir, const char* name);
+
+// Exact Y'/Cb/Cr codes, in the frame's bit depth (0 .. 2^depth - 1; 10-bit narrow-range grey: Cb = Cr = 512)
+struct YuvCodes {
+    int y = 0, cb = 0, cr = 0;
+    bool operator==(const YuvCodes&) const = default;
+};
+// "573/512/512": what a failed check prints
+inline std::ostream& operator<<(std::ostream& os, const YuvCodes& c) { return os << c.y << '/' << c.cb << '/' << c.cr; }
+// A rectangle of other codes over a flat frame: luma pixels [x, x + width) x [y, y + height), and the chroma samples that cover them. Its
+// sides must be multiples of the chroma subsampling (2 across in 4:2:0 / 4:2:2, 2 down in 4:2:0): the chroma then covers the patch exactly.
+struct CodePatch {
+    uint32_t x = 0, y = 0, width = 0, height = 0;
+    YuvCodes codes;
+};
+// A frame of one code with patches of others (a later patch over an earlier one)
+struct FlatPicture {
+    YuvCodes fill;
+    std::vector<CodePatch> patches;
+};
+// That picture as frame `index` of layout `desc` (8 / 10 / 12 / 16 bits, 4:2:0 / 4:2:2 / 4:4:4). Throws for a code the depth cannot hold
+// and for a patch off the frame or off the chroma grid: a test's mistake, never a picture that tests something else.
+CpuFrame FlatFrame(int64_t index, const FrameDesc& desc, const FlatPicture& picture);
+// A clip of it (WriteClipWith in the layout of spec.pixFmt: 8-bit frames for p010le / yuv444p16le; the spec's tags - container, encoder,
+// frameColor - and HDR records as it says). FFV1 keeps every code. prores_ks is lossy: an 8x8 block of one code (luma; 8x8 chroma
+// samples, 16 pixels across in 4:2:2) keeps it, a block across an edge may ring by a few codes - sample a patch inside its blocks.
+std::filesystem::path WriteFlatClip(const std::filesystem::path& path, const ClipSpec& spec, const FlatPicture& picture);
+// The same with frame i's own picture (a cut, a fade of codes)
+std::filesystem::path WriteFlatClipWith(const std::filesystem::path& path, const ClipSpec& spec,
+                                        const std::function<FlatPicture(int64_t)>& pictureOf);
+
+// What a video holds at a pixel - decoded in software by libavcodec itself (not by the product's decoder: a result as stored, nothing
+// turned or converted), frame `frame` in display order.
+struct YuvSample {
+    YuvCodes codes;           // Y' of pixel (x, y); Cb and Cr of the chroma sample under it
+    int bitDepth = 0;         // of the decoded samples
+    std::string pixelFormat;  // the decoded layout by FFmpeg's name ("yuv420p10le")
+    uint32_t width = 0, height = 0;
+    RawTags tags;  // the frame's colour tags (libavcodec fills what the bitstream leaves unsaid from the stream's parameters)
+};
+// Throws for a pixel off the frame, a frame past the end, a layout that is not Y'CbCr (RGB, palette, big-endian) and a codec without a
+// software decoder (AV1).
+YuvSample SampleAt(const std::filesystem::path& video, int64_t frame, uint32_t x, uint32_t y);
+// The codes of pixel (x, y) of a frame in memory (DecodeAll: the product's decoder, a turned clip turned; FlatFrame)
+YuvCodes CodesAt(const CpuFrame& frame, uint32_t x, uint32_t y);
+
+// A colour pass folder (color_sr, color_nr, color_fg, ...) of flat frames whose manifest says the colour a test picks: the colorspace and
+// primaries a stage reading it checks (PassColourMismatch, the encode's domain check) and the label of the source it was made from.
+// Everything else is Manifest::ForPass's (no fps, no source hash) - Load / Save the manifest to say more.
+struct ColourPassSpec {
+    PassKind kind = PassKind::ColorSr;
+    uint32_t width = 64, height = 48;
+    int64_t frames = 4;
+    FileFormat format = FileFormat::Exr;
+    std::string colorspace = "srgb";  // "srgb" | "pq" | "hlg" | "log" ("" - unsaid, read as srgb)
+    std::string primaries;            // "" (an SDR source's pass: not written) | "bt709" | "bt2020" | "smpte432"
+    std::string sourceFormat;         // `source.format` ("yuv420p10+c.pq.sdr1"); "" - not written (a pass from before the labels)
+    float r = 0.5f, g = 0.5f, b = 0.5f;  // every pixel
+};
+std::filesystem::path WriteColourPass(const std::filesystem::path& dir, const ColourPassSpec& spec);
 
 }  // namespace dlssvid::test

@@ -64,24 +64,7 @@ bool HaveNvidia() {
     return !dev.IsWarp() && dev.IsNvidia();
 }
 
-RawTags Tags(int m, int p, int t, int range = 1) { return RawTags{m, p, t, range, 0}; }
-
-// BT.2020 primaries, D65, 0.0001-1000 cd/m2 - in MP4 / MOV's units (1/50000, 1/10000): exact through mdcv
-Mdcv Mastering1000() {
-    Mdcv m;
-    m.primaries[0][0] = {35400, 50000};
-    m.primaries[0][1] = {14600, 50000};
-    m.primaries[1][0] = {8500, 50000};
-    m.primaries[1][1] = {39850, 50000};
-    m.primaries[2][0] = {6550, 50000};
-    m.primaries[2][1] = {2300, 50000};
-    m.white[0] = {15635, 50000};
-    m.white[1] = {16450, 50000};
-    m.minLum = {1, 10000};
-    m.maxLum = {10000000, 10000};
-    m.hasPrimaries = m.hasLuminance = true;
-    return m;
-}
+// Tags and Mastering1000 (BT.2020 primaries, D65, 0.0001-1000 cd/m2, exact through mdcv): TestClips.h (TASK-0082)
 
 // Matroska stores the values as floats (matroskadec reads them back through av_d2q): equal within its rounding
 bool Near(const Mdcv& a, const Mdcv& b) {

@@ -33,6 +33,8 @@ add_executable(dlssvid_unit_tests
   unit/test_hdr_gamut.cpp
   unit/test_hdr_bench.cpp
   unit/test_hdr_source.cpp
+  unit/test_hdr_reference.cpp
+  integration/HdrReference.h
   unit/test_depth_preprocess.cpp
   unit/test_depth_postprocess.cpp
   unit/test_depth_models.cpp
@@ -79,6 +81,8 @@ set(DLSSVID_SHADER_HEADERS "")
 dlssvid_compile_shader_ex(${CMAKE_CURRENT_SOURCE_DIR}/unit/frozen/NrCompose_pr7.hlsl CSMain cs_6_0 g_NrComposePr7CS frozen NrComposePr7_cs.h)
 target_sources(dlssvid_unit_tests PRIVATE ${DLSSVID_SHADER_HEADERS} unit/frozen/NrComposePr7Dispatch.h)
 target_include_directories(dlssvid_unit_tests PRIVATE ${DLSSVID_SHADER_GEN_DIR} ${DLSSVID_CORE_SHADER_GEN_DIR})
+# TASK-0082: the tests' own BT.2100 reference (integration/HdrReference.h, header-only) - the unit exe compiles no TestClips
+target_include_directories(dlssvid_unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/integration)
 target_compile_definitions(dlssvid_unit_tests PRIVATE
   DLSSVID_TEST_TMP="${CMAKE_BINARY_DIR}/test-tmp"
   DLSSVID_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
@@ -88,6 +92,7 @@ catch_discover_tests(dlssvid_unit_tests TEST_PREFIX "unit." DISCOVERY_MODE PRE_T
 add_executable(dlssvid_integration_tests
   integration/TestClips.h
   integration/TestClips.cpp
+  integration/HdrReference.h
   integration/test_passthrough.cpp
   integration/test_formats.cpp
   integration/test_av1_decode.cpp
@@ -122,6 +127,7 @@ add_executable(dlssvid_integration_tests
   integration/test_hdr.cpp
   integration/test_hdr_passthrough.cpp
   integration/test_sdr_guards.cpp
+  integration/test_hdr_sdr1.cpp
 )
 target_link_libraries(dlssvid_integration_tests PRIVATE dlssvid_core Catch2::Catch2WithMain)
 dlssvid_utf8_code_page(dlssvid_integration_tests)  # paths as std::string, as in the CLI and the GUI

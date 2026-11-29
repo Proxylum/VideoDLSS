@@ -57,50 +57,7 @@ CliRun RunAll(const std::vector<std::string>& args, const std::filesystem::path&
     return r;
 }
 
-RawTags Tags(int m, int p, int t, int range = 1) { return RawTags{m, p, t, range, 0}; }
-
-Mdcv Mastering1000() {
-    Mdcv m;
-    m.primaries[0][0] = {35400, 50000};
-    m.primaries[0][1] = {14600, 50000};
-    m.primaries[1][0] = {8500, 50000};
-    m.primaries[1][1] = {39850, 50000};
-    m.primaries[2][0] = {6550, 50000};
-    m.primaries[2][1] = {2300, 50000};
-    m.white[0] = {15635, 50000};
-    m.white[1] = {16450, 50000};
-    m.minLum = {1, 10000};
-    m.maxLum = {10000000, 10000};
-    m.hasPrimaries = m.hasLuminance = true;
-    return m;
-}
-
-ClipSpec Small(const char* codec = "ffv1", const char* pixFmt = "yuv420p10le", int frames = 4) {
-    ClipSpec s;
-    s.width = 64;
-    s.height = 48;
-    s.frames = frames;
-    s.codec = codec;
-    s.pixFmt = pixFmt;
-    return s;
-}
-
-std::filesystem::path PqFfv1(const std::filesystem::path& dir, const char* name, ClipHdr hdr = {}, RawTags tags = Tags(9, 9, 16)) {
-    ClipSpec s = Small();
-    s.color = tags;
-    s.hdr = hdr;
-    return WriteClip(dir / name, s);
-}
-
-std::filesystem::path HlgProRes(const std::filesystem::path& dir, const char* name) {
-    ClipSpec s = Small("prores_ks", "yuv422p10le");
-    s.color = Tags(9, 9, 14);
-    s.frameColor = [](int64_t) { return Tags(9, 9, 18); };
-    s.hdr.mastering = Mastering1000();
-    s.hdr.light = Cll{1000, 400};
-    s.hdr.ambient = Amve{{3140000, 10000}, {15635, 50000}, {16450, 50000}};
-    return WriteClip(dir / name, s);
-}
+// Tags, Mastering1000, Small, PqFfv1 and HlgProRes: TestClips.h (TASK-0082 moved them there for the TC-2 tests)
 
 ProcessOptions Passthrough(const std::filesystem::path& in, const std::filesystem::path& out, const char* codec) {
     ProcessOptions o;
