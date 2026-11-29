@@ -2009,8 +2009,10 @@ TEST_CASE("h264_nvenc result of PQ processing in MP4 is tagged 1/1/1 and publish
     CHECK(s.colorSpace == 1);
     CHECK(s.colorPrimaries == 1);
     CHECK(s.colorTrc == 1);
+    CHECK(s.colorRange == 1);
     CHECK(s.container == Tags(1, 1, 1, 1));  // colr
-    CHECK(FrameColors(o.output)[0] == Tags(1, 1, 1, 1));  // the VUI
+    // the VUI alone: bitstreamOnly keeps the decoder from filling unsaid frame tags from MP4's colr
+    CHECK(FrameColors(o.output, 1, true).at(0) == Tags(1, 1, 1, 1));
     CHECK_FALSE(s.hdr.mdcv);
     CHECK_FALSE(s.hdr.cll);
 }

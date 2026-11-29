@@ -13,9 +13,11 @@ struct AVPacketSideData;
 
 namespace dlssvid {
 
-// TASK-0075 / TASK-0078 (HDR step TB-1): what a source's colour is - read from every layer that says it, classified, with notes. Nothing
-// here changes how a source is read or written yet: ResolveColor (convert/ColorPlan.h) still reads VideoStreamInfo's four codecpar fields
-// (ColorInfoFromStream the matrix and the range, the result's tags the primaries and the transfer); it acts on the class from TB-2 on.
+// TASK-0075 / TASK-0078 (HDR step TB-1): what a source's colour is - read from every layer that says it, classified, with notes. Every
+// role of ColorPlan (convert/ColorPlan.h) takes it: on the legacy path (an SDR source whose layers agree) ResolveColor reads as before by
+// VideoStreamInfo's four codecpar fields (ColorInfoFromStream the matrix and the range, ResultColorTags the primaries and the transfer);
+// off it the plan takes the effective tags - the matrix by its tag, the primaries (2 read as BT.2020), the range -, the class and its stops
+// (ProcessStopOf), and WrittenTags for passthrough (TB-2) and for processing of wide gamut and log (TC-2).
 
 // Where a colour tag or an HDR record of a source was read.
 enum class TagFrom : uint8_t {
