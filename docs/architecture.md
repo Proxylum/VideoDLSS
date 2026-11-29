@@ -546,7 +546,8 @@ IUpscaler: dlss (NGX, по умолчанию) | trt (ONNX-модели чере
   читает в домене его кодов (`MeasureDecode()`, домен — `CodesPass()`; папку — по `colorspace` / `primaries` манифеста, TC-2):
   стороны разных доменов дают предупреждение, у кодов pq / hlg — строка о том, что Y взвешивает коды весами BT.709, JSON —
   `domain`; у двух сторон SDR-пути (SDR-видео или пасс без `primaries`; пасс SDR BT.709 из HDR, `srgb` / `bt709`, к ним не
-  относится) сообщения и JSON прежние.
+  относится) сообщения и JSON прежние. Видео, коды которого план не читает (`codes != None`: матрица без чтения Y'CbCr, база IPT,
+  RGB-HDR, расходящиеся слои), — тоже сторона SDR-пути: `MeasureDecode()` у него — `ColorInfoFromStream`, как до TC-2.
 
 ### Neural Rendering (этап 6)
 
@@ -568,7 +569,8 @@ INrBackend: ngx (nvngx_dlssnr.dll, NGX Feature 18) | stub (детерминир�
   display-referred sRGB [0, 1] — то, что принимает модель (ComfyUI подаёт clamp [0,1]). Для SDR-источников по умолчанию
   passthrough (точная копия). Входные кривые `pq` / `hlg` — для HDR-кадров без разметки: видео PQ / HLG программа сама
   переводит в SDR BT.709 (TC-2), и при `FromHdr()` NR подаёт тонмапперу `srgb` (`NrTonemapOf`; `stage_params.tonemap` пасса
-  пишет применённую кривую и рядом `input_transfer_asked` / `input_transfer_note`). CPU-эталон `TonemapReference` — для тестов.
+  пишет применённую кривую, а если просили не `srgb`, — рядом `input_transfer_asked` / `input_transfer_note`). CPU-эталон
+  `TonemapReference` — для тестов.
 - `NgxNrBackend` — Feature 18 по образцу ComfyUI-DLSS5-NR (последовательность вызовов) и OptiScaler_DLSSNR (имена параметров):
   1. диагностика **до** любого вызова: GPU, архитектура (CUDA compute capability, иначе по имени), версия драйвера из UMD-версии
      DXGI (`32.0.15.9186` → 591.86; порог **616.56**, `--skip-driver-check`), путь + размер + **SHA-256** `nvngx_dlssnr.dll`,

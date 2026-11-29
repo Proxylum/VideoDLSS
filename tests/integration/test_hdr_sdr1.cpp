@@ -1851,8 +1851,9 @@ TEST_CASE("export of PQ: codes by default, SDR for comfyui and --dynamic-range s
         const std::string p3 = WriteColourPass(dir / "p3_pass", p3Spec).string();
         const std::string p3Held = "export: " + p3 + ": the pass holds the HDR codes pq / smpte432 as they are, and HDR under primaries smpte432 has "
                                                       "no SDR reading yet - it comes with HDR results (a later version); export its codes as they are without ";
+        // the preset alone: the advice names the preset alone, not a --dynamic-range the user did not give (review r8)
         CHECK_THAT(refused("from_p3_comfy", {"export", "--from-dir", p3, "--preset", "comfyui"}, p3Held + "the comfyui preset"),
-                   !ContainsSubstring("export --input <video>"));
+                   !ContainsSubstring("export --input <video>") && !ContainsSubstring("the comfyui preset and --dynamic-range sdr"));
         CHECK_THAT(refused("from_p3_sdr", {"export", "--from-dir", p3, "--dynamic-range", "sdr"}, p3Held + "--dynamic-range sdr"),
                    !ContainsSubstring("export --input <video>"));
         refused("from_p3_both", {"export", "--from-dir", p3, "--preset", "comfyui", "--dynamic-range", "sdr"},

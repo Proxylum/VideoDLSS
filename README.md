@@ -420,7 +420,9 @@ pass folder is exported as it is: a folder of pq / hlg codes is refused for SDR 
 comfyui` (under other primaries, P3, with the note that their SDR comes with HDR results). `compare` measures a video in its codes, so an HDR video and its exported codes agree; sides of different domains (an HDR
 video against an SDR result) are warned of - PSNR then measures the difference of the domains -, a side of pq / hlg codes adds a line
 that Y weighs them by BT.709, and `--json` names both domains (not for two sides of the SDR path - an SDR video or a pass without
-`primaries` -, which keep the old warning and JSON; a pass of SDR BT.709 from HDR, `srgb` / `bt709`, is not one).
+`primaries` -, which keep the old warning and JSON; a pass of SDR BT.709 from HDR, `srgb` / `bt709`, is not one). A video whose codes
+are not read (`not supported`: a matrix the reading has no Y'CbCr for, a Dolby Vision IPT base, RGB HDR, layers that disagree) is
+measured as before as well - by the SDR reading, with no domain in the JSON and no line of weights.
 
 Paths may contain any letters: `dlssvid` and `dlssvid-gui` run with UTF-8 as their code page. The CLI prints UTF-8,
 so in a console with the OEM code page (866 on Russian Windows) Cyrillic in its output reads wrong; `chcp 65001` first.

@@ -233,8 +233,9 @@ NR, апскейла и FG только рядом с таймером стад�
 модель не вызывается: `bypass: true`, `passes: 0`, `model_intensity` нет. `stage_params.vram_mib_per_pass` — видеопамять фичи
 каждого прохода (рост `CurrentUsage` процесса по DXGI на её `CreateFeature`, МиБ; PR-5; у stub — 0, фичи у него нет); без
 замера (DXGI не отдал память) поля нет. `stage_params.tonemap` — применённые `curve`, `input_transfer`, `exposure_ev`. У кадров
-SDR из HDR (TC-2) входная кривая не применяется: `input_transfer` — `srgb`, а рядом `input_transfer_asked` (что просили, например
-`pq`) и `input_transfer_note` `not applied: HDR source`; у SDR-источника этих ключей нет, запись прежняя.
+SDR из HDR (TC-2) входная кривая не применяется: `input_transfer` — `srgb`, а если просили другую (`pq`, `hlg`, `linear`), рядом
+`input_transfer_asked` (что просили) и `input_transfer_note` `not applied: HDR source`; при `srgb`, как и у SDR-источника, этих
+ключей нет, запись прежняя.
 
 **Склейки (PR-13).** Пасс `scenes` — пасс данных: `channels: []`, кадров нет, `frame_range` — проанализированные кадры
 исходника, размер и fps — исходника. `stage_params`: `threshold`, `off` (порог 0), `scene_cuts` (кадры, каждый начинает
