@@ -392,10 +392,12 @@ void UpscaleStage::Shutdown() {
     initialized_ = false;
 }
 
-UpscaleRunResult RunUpscale(VideoDecoder& decoder, D3D12Device& device, UpscaleStageOptions options, int64_t maxFrames, const std::function<void(int64_t)>& progress, const nlohmann::json& params) {
+namespace {
+UpscaleRunResult RunUpscaleWriting(VideoDecoder& decoder, D3D12Device& device, UpscaleStageOptions options, int64_t maxFrames, const std::function<void(int64_t)>& progress,
+                                   const nlohmann::json& params) {
     const auto& info = decoder.Info();
     const ColorPlan plan = ResolveColor(info);
-    ApplyStageColour(options, plan, info);  // TC-2: process, the standalone command and the GUI's stage run alike
+    ApplyStageColour(options, plan, info, "upscale");  // TC-2: process, the standalone command and the GUI's stage run alike
     options.fps = info.frameRate;
     options.sar = info.sar;  // TASK-0073: process and the standalone command alike
     options.uploadToGpu = false;  // single-stage run: nothing reads the slot
@@ -424,6 +426,13 @@ UpscaleRunResult RunUpscale(VideoDecoder& decoder, D3D12Device& device, UpscaleS
     r.upscaler = raw->Upscaler() ? raw->Upscaler()->Describe() : nlohmann::json::object();
     pipeline.Shutdown();
     return r;
+}
+}  // namespace
+
+UpscaleRunResult RunUpscale(VideoDecoder& decoder, D3D12Device& device, UpscaleStageOptions options, int64_t maxFrames, const std::function<void(int64_t)>& progress, const nlohmann::json& params) {
+    std::vector<std::filesystem::path> dirs;  // the folder the run writes (UpscaleStage::OutDir)
+    if (!options.outputDir.empty()) dirs.push_back(options.outputDir / "color_sr");
+    return WithoutClassChangeDebris("upscale", dirs, [&] { return RunUpscaleWriting(decoder, device, std::move(options), maxFrames, progress, params); });
 }
 
 }  // namespace dlssvid

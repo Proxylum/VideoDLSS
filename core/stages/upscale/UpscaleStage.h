@@ -127,6 +127,8 @@ struct UpscaleRunResult {
     std::filesystem::path outDir;
     nlohmann::json upscaler;
 };
+// A frame of another colour class than the plan's stops it (ColourClassChanged) with what it wrote of color_sr removed
+// (WithoutClassChangeDebris, stages/StageColour.h).
 UpscaleRunResult RunUpscale(VideoDecoder& decoder, D3D12Device& device, UpscaleStageOptions options, int64_t maxFrames = -1,
                             const std::function<void(int64_t)>& progress = {},
            const nlohmann::json& params = nlohmann::json::object());

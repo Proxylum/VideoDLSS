@@ -285,7 +285,8 @@ void DepthStage::Shutdown() {
     initialized_ = false;
 }
 
-DepthRunResult RunDepth(VideoDecoder& decoder, D3D12Device& device, DepthStageOptions options, int64_t maxFrames, const std::function<void(int64_t)>& progress) {
+namespace {
+DepthRunResult RunDepthWriting(VideoDecoder& decoder, D3D12Device& device, DepthStageOptions options, int64_t maxFrames, const std::function<void(int64_t)>& progress) {
     const auto& info = decoder.Info();
     // TC-2: the guide colour (an HDR source as SDR BT.709 from HDR) and the label with its guide token - process, the standalone command
     // and the GUI's stage run alike (process stamps its own label over it)
@@ -318,6 +319,14 @@ DepthRunResult RunDepth(VideoDecoder& decoder, D3D12Device& device, DepthStageOp
     r.stabilize = StabilizeModeName(raw->Stabilizer().GetMode());
     pipeline.Shutdown();
     return r;
+}
+}  // namespace
+
+DepthRunResult RunDepth(VideoDecoder& decoder, D3D12Device& device, DepthStageOptions options, int64_t maxFrames, const std::function<void(int64_t)>& progress) {
+    std::vector<std::filesystem::path> dirs;  // the folders the run writes (DepthStage::RawDir / DlssDir)
+    if (!options.outputDir.empty()) dirs.push_back(options.outputDir / "depth_raw");
+    if (!options.outputDir.empty() && options.writeDlss) dirs.push_back(options.outputDir / "depth_dlss");
+    return WithoutClassChangeDebris("depth", dirs, [&] { return RunDepthWriting(decoder, device, std::move(options), maxFrames, progress); });
 }
 
 }  // namespace dlssvid

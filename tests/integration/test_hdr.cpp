@@ -14,6 +14,8 @@
 #include <vector>
 
 #include "TestClips.h"
+#include "convert/ColorConvert.h"
+#include "convert/ColorPlan.h"
 #include "gpu/D3D12Device.h"
 #include "io/SourceColor.h"
 #include "io/VideoDecoder.h"
@@ -568,6 +570,31 @@ TEST_CASE("The viewport reads frames without a colour look", "[integration][hdr]
     const auto source = FrameStore::VideoSource("source", clip);
     REQUIRE(source);
     CHECK(FirstFrameDecodes() == decodes);
+    CHECK(FirstPacketPeeks() == peeks);
+}
+
+// TASK-0082 (review r2 of TC-2): the viewport reads a source as the probe that looked at it (AppModel's) - by the look it cached, still
+// without one of its own. Mixed signalling (I24's clip: SDR frame headers under a PQ colr) is LayersDiffer to the probe, its View() the
+// matrix by the height (BT.601 at 48 lines); by the codec parameters alone it would be PQ codes read by BT.2020.
+TEST_CASE("The viewport reads a mixed-signalling source by the first look its probe cached", "[integration][hdr][cache]") {
+    const auto dir = Dir("viewport_mixed");
+    ClipSpec s = Small("prores_ks", "yuv422p10le");
+    s.color = Tags(9, 9, 16);
+    s.frameColor = [](int64_t) { return Tags(1, 1, 1); };
+    const auto clip = WriteClip(dir / "mixed.mov", s);
+    SetOld(clip, std::chrono::minutes(60));
+    const auto tagsOnly = FrameStore::VideoSource("source", clip);  // nothing cached yet: the tags alone, as before
+    REQUIRE(tagsOnly);
+    CHECK(tagsOnly->color.matrix == ColorMatrix::Bt2020);
+    VideoDecoder probe(clip, VideoDecoder::Probe());
+    const ColorPlan plan = ResolveColor(probe.Info());
+    REQUIRE(plan.codes == ColourStop::LayersDiffer);
+    REQUIRE(plan.View().matrix != ColorMatrix::Bt2020);
+    const int64_t decodes = FirstFrameDecodes(), peeks = FirstPacketPeeks();
+    const auto source = FrameStore::VideoSource("source", clip);
+    REQUIRE(source);
+    CHECK(source->color == plan.View());
+    CHECK(FirstFrameDecodes() == decodes);  // the probe's look, none of its own
     CHECK(FirstPacketPeeks() == peeks);
 }
 

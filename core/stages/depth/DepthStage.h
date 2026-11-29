@@ -112,6 +112,8 @@ struct DepthRunResult {
 };
 class VideoDecoder;
 class D3D12Device;
+// A frame of another colour class than the plan's stops it (ColourClassChanged) with what it wrote of depth_raw / depth_dlss removed
+// (WithoutClassChangeDebris, stages/StageColour.h).
 DepthRunResult RunDepth(VideoDecoder& decoder, D3D12Device& device, DepthStageOptions options, int64_t maxFrames = -1,
                         const std::function<void(int64_t)>& progress = {});
 

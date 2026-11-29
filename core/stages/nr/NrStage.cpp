@@ -668,7 +668,7 @@ namespace {
 NrRunResult RunNrFrames(const VideoStreamInfo& info, const ColorPlan& plan, D3D12Device& device, NrStageOptions options,
                         const std::function<bool(CpuFrame&)>& next, int64_t maxFrames, const std::function<void(int64_t)>& progress,
                         const nlohmann::json& params) {
-    ApplyStageColour(options, plan, info);  // TC-2: process, the standalone command and the GUI's stage run alike
+    ApplyStageColour(options, plan, info, "nr");  // TC-2: process, the standalone command and the GUI's stage run alike
     options.fromHdr = plan.FromHdr();
     options.fps = info.frameRate;
     options.sar = ColourPixelAspect(options.colorDir, info.sar, info.width, info.height);  // TASK-0073: of the colour NR reads
@@ -711,7 +711,9 @@ NrRunResult RunNr(VideoDecoder& decoder, D3D12Device& device, NrStageOptions opt
         RequireOneColourClass(decoder, plan, "nr");  // TC-2: a frame of another class is not read with this plan's colour
         return true;
     };
-    return RunNrFrames(decoder.Info(), plan, device, std::move(options), next, maxFrames, progress, params);
+    std::vector<std::filesystem::path> dirs;  // the folder the run writes (NrStage::OutDir)
+    if (!options.outputDir.empty()) dirs.push_back(options.outputDir / "color_nr");
+    return WithoutClassChangeDebris("nr", dirs, [&] { return RunNrFrames(decoder.Info(), plan, device, std::move(options), next, maxFrames, progress, params); });
 }
 
 NrRunResult RunNrFromPasses(const VideoStreamInfo& info, D3D12Device& device, NrStageOptions options, int64_t from, int64_t count,

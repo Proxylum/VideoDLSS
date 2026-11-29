@@ -70,9 +70,10 @@ struct PassFingerprint {
     ToolInfo tool;
     std::string Short() const;  // first 8 hex digits of the value
 };
-// `sourceFormat` is the layout the source decodes into (FrameDesc::Name(): "yuv444p10" ...): a stage reads different
-// samples from a 10-bit source than from its 8-bit 4:2:0 reduction, so it is part of the fingerprint — except the
-// legacy layout "yuv420p" (and an empty string), which leaves the fingerprints of every 8-bit source as they were.
+// `sourceFormat` is the source's label (SourceFormatLabel): the layout it decodes into (FrameDesc::Name(): "yuv444p10" ...), its
+// turn and, off the SDR path, the colour token of the stage's role (TC-2) - a stage reads different samples from a 10-bit source than
+// from its 8-bit 4:2:0 reduction, from a turned frame, from another reading of the colour, so it is part of the fingerprint — except the
+// legacy label "yuv420p" (and an empty string): only an 8-bit 4:2:0 SDR source without a turn keeps its old fingerprints.
 PassFingerprint ComputeFingerprint(const std::string& stage, const std::string& sourceHash, const nlohmann::json& params,
                                    const std::map<std::string, std::string>& inputs, const ToolInfo& tool, const std::string& sourceFormat = {});
 // The source layout a fingerprint stands for when the manifest does not say: 8-bit 4:2:0, what every pass was made from

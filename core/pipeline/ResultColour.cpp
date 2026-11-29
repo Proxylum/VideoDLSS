@@ -3,6 +3,7 @@
 #include <cmath>
 
 #include "io/VideoEncoder.h"
+#include "util/Log.h"
 
 extern "C" {
 #include <libavutil/mathematics.h>
@@ -64,18 +65,46 @@ std::string StaleRecords(const SourceColor& c) {
     return what;
 }
 
+// The output's container as the colour rules see it: what it keeps (ContainerColorCapsFor) and its name in a message (the muxer, else the
+// extension)
+struct ContainerColour {
+    VideoEncoder::ContainerColorCaps caps;
+    std::string name;
+};
+ContainerColour ContainerColourOf(const std::filesystem::path& output) {
+    ContainerColour k;
+    k.caps = VideoEncoder::ContainerColorCapsFor(output);
+    k.name = k.caps.muxer.empty() ? output.extension().string() : k.caps.muxer;
+    return k;
+}
+
+// The container rule of a result off the legacy path - one for a passthrough, a processed result and a stage's preview (TC-2 review r2):
+// a class off SDR (`cls`: PQ / HLG passed through, wide gamut, log) needs its tags - refused where the container keeps none
+void RequireContainerTags(const ContainerColour& k, SourceClass cls, const std::filesystem::path& output, const std::string& where) {
+    if (!output.empty() && cls != SourceClass::Legacy && !k.caps.tags)
+        throw ColourUnsupported(ColourStop::NoContainerTags, cls,
+                                where + ": " + std::string(ClassWords(cls)) + " needs its colour tags, and " + k.name +
+                                    " has no place for them: players would show it as SDR - write it as .mp4, .mov or .mkv");
+}
+// ... and SDR from HDR where no tag is kept (D21): a player takes the matrix by the frame height - BT.601 below 720 lines - from a BT.709
+// result (NVENC writes its own tags into the stream)
+std::optional<PlanNote> UntaggedMatrixNote(const ContainerColour& k, bool sdrFromHdr, const std::string& codec) {
+    if (!sdrFromHdr || k.caps.tags || NvencCodec(codec)) return std::nullopt;
+    return PlanNote{"encode.untagged_matrix", "warning", "encode",
+                    k.name + " keeps no colour tags: players take the matrix by the frame height (BT.601 below 720 lines), the result is BT.709 - "
+                             "write .mp4, .mov or .mkv"};
+}
+
 // The colour a result off the legacy path writes, what its output container keeps of it (checked back, ResultFile) and notes of what is
 // lost - one rule for a passthrough and a processed result
 PassthroughColour WrittenColour(const ResultSide& side, const VideoStreamInfo& info, const std::string& codec, const OutputFormatRequest& format,
                                 const std::filesystem::path& output, const std::string& where) {
     PassthroughColour pc;
     pc.tags = side.tags;
-    const VideoEncoder::ContainerColorCaps caps = VideoEncoder::ContainerColorCapsFor(output);
-    const std::string container = caps.muxer.empty() ? output.extension().string() : caps.muxer;
-    if (!output.empty() && side.cls != SourceClass::Legacy && !caps.tags)
-        throw ColourUnsupported(ColourStop::NoContainerTags, side.cls,
-                                where + ": " + std::string(ClassWords(side.cls)) + " needs its colour tags, and " + container +
-                                    " has no place for them: players would show it as SDR - write it as .mp4, .mov or .mkv");
+    const ContainerColour k = ContainerColourOf(output);
+    const VideoEncoder::ContainerColorCaps& caps = k.caps;
+    const std::string& container = k.name;
+    RequireContainerTags(k, side.cls, output, where);
     pc.meta = side.meta;
     auto note = [&](std::string key, std::string level, std::string text) {
         pc.encodeNotes.push_back(PlanNote{std::move(key), std::move(level), "encode", std::move(text)});
@@ -87,12 +116,7 @@ PassthroughColour WrittenColour(const ResultSide& side, const VideoStreamInfo& i
         note("encode.hdr_8bit", "warning",
              "HDR in 8 bits (" + codec + "): its gradations come out in steps (banding) - a 10-bit encoder keeps them (hevc_nvenc, av1_nvenc, prores_ks)");
     if (output.empty()) return pc;  // a plan without an output named: what the container keeps is not known yet
-    // SDR from HDR where no tag is kept (D21): a player takes the matrix by the frame height - BT.601 below 720 lines - from a BT.709 result
-    // (NVENC writes its own tags into the stream)
-    if (side.sdrFromHdr && !caps.tags && !NvencCodec(codec))
-        note("encode.untagged_matrix", "warning",
-             container + " keeps no colour tags: players take the matrix by the frame height (BT.601 below 720 lines), the result is BT.709 - "
-                         "write .mp4, .mov or .mkv");
+    if (auto untagged = UntaggedMatrixNote(k, side.sdrFromHdr, codec)) pc.encodeNotes.push_back(std::move(*untagged));
 
     ResultColor expect;
     // the tags read back: the container's colour (MP4 / MOV colr only with all three said) or the codec's own (NVENC's VUI)
@@ -167,6 +191,13 @@ PassthroughColour WrittenColour(const ResultSide& side, const VideoStreamInfo& i
 }  // namespace
 
 bool CodecKeepsRange(const std::string& codec) { return NvencCodec(codec); }
+
+void RequirePreviewContainer(const ColorPlan& plan, const std::string& codec, const std::filesystem::path& video, const std::string& where) {
+    if (plan.legacy || video.empty()) return;  // SDR: written as before
+    const ContainerColour k = ContainerColourOf(video);
+    RequireContainerTags(k, plan.FromHdr() ? SourceClass::Legacy : plan.cls, video, where);  // SDR BT.709 from HDR: no class needing tags
+    if (const auto untagged = UntaggedMatrixNote(k, plan.FromHdr(), codec)) Log()->warn("{}: {}", where, untagged->text);
+}
 
 PassthroughColour PlanPassthroughColour(const VideoStreamInfo& info, const std::string& codec, const OutputFormatRequest& format,
                                         const std::filesystem::path& output, const std::string& where) {

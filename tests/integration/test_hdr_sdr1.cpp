@@ -19,6 +19,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -362,6 +363,74 @@ TEST_CASE("upscale, nr and fg --video of a PQ clip: tags 1/1/1, red by BT.709", 
         CHECK(m.colorspace == "srgb");
         CHECK(m.primaries == "bt709");
         CHECK(m.sourceFormat == "yuv420p10+c.pq.sdr1");
+    }
+}
+
+// Review r2 of TC-2: a colour stage's preview is written by a result's container rule (RequirePreviewContainer) - wide gamut and log codes
+// into a container without colour tags (AVI with FFV1, which writes none either) refused in the result's words before any file (no
+// preview, no pass); SDR from HDR written there with the warning of the matrix its players take; an SDR source's preview as before.
+TEST_CASE("A stage preview of wide gamut or log into AVI is refused before any file; SDR from HDR there is warned of",
+          "[integration][hdr][sdr1][cli]") {
+    const auto dir = Dir("preview_avi");
+    ClipSpec wideSpec = Small(), logSpec = Small();
+    wideSpec.color = Tags(9, 9, 1);
+    logSpec.color = Tags(9, 9, 9);
+    const auto wide = WriteFlatClip(dir / "wide.mkv", wideSpec, FlatPicture{{600, 400, 700}, {}});
+    const auto logCurve = WriteFlatClip(dir / "log.mkv", logSpec, FlatPicture{{600, 400, 700}, {}});
+    const auto pq = PqFfv1(dir, "pq.mkv");
+    const auto sdr = WriteClip(dir / "sdr.mkv", Small("ffv1", "yuv420p10le"));
+    struct Cmd {
+        const char* stage;
+        std::vector<std::string> extra;
+        const char* pass;
+    };
+    const std::vector<Cmd> cmds = {{"upscale", {"--backend", "bicubic"}, "color_sr"},
+                                   {"nr", {"--backend", "stub", "--intensity", "0"}, "color_nr"},
+                                   {"fg", {"--backend", "blend", "--multiplier", "2"}, "color_fg"}};
+    const std::string untagged = "avi keeps no colour tags: players take the matrix by the frame height (BT.601 below 720 lines), the result is BT.709";
+    for (const Cmd& c : cmds) {
+        INFO(c.stage);
+        struct Run {
+            CliRun cli;
+            std::filesystem::path passes, video;
+        };
+        auto run = [&](const std::filesystem::path& clip) {
+            Run r;
+            const std::string name = clip.stem().string() + "_" + c.stage;
+            r.passes = dir / (name + "_passes");
+            r.video = dir / (name + ".avi");
+            std::vector<std::string> args{c.stage, "-i", clip.string(), "-o", r.passes.string(), "--warp", "--video", r.video.string(), "--codec", "ffv1"};
+            args.insert(args.end(), c.extra.begin(), c.extra.end());
+            r.cli = RunAll(args, dir / (name + ".log"));
+            return r;
+        };
+        std::vector<std::pair<std::filesystem::path, std::string>> refused = {{wide, "wide gamut SDR"}};
+        if (std::string(c.stage) == "upscale") refused.emplace_back(logCurve, "log curve");
+        for (const auto& [clip, words] : refused) {
+            INFO(clip.filename().string());
+            const Run r = run(clip);
+            INFO(r.cli.out);
+            CHECK(r.cli.code != 0);
+            CHECK_THAT(r.cli.out, ContainsSubstring(std::string(c.stage) + " --video " + r.video.string() + ": " + words +
+                                                    " needs its colour tags, and avi has no place for them: players would show it as SDR - "
+                                                    "write it as .mp4, .mov or .mkv"));
+            CHECK_FALSE(std::filesystem::exists(r.video));
+            CHECK_FALSE(std::filesystem::exists(r.passes / c.pass));
+        }
+        {  // SDR BT.709 from HDR: written, the players' matrix warned of
+            const Run r = run(pq);
+            INFO(r.cli.out);
+            REQUIRE(r.cli.code == 0);
+            CHECK(std::filesystem::exists(r.video));
+            CHECK_THAT(r.cli.out, ContainsSubstring(std::string(c.stage) + " --video " + r.video.string() + ": " + untagged));
+        }
+        {  // SDR: as before
+            const Run r = run(sdr);
+            INFO(r.cli.out);
+            REQUIRE(r.cli.code == 0);
+            CHECK(std::filesystem::exists(r.video));
+            CHECK_THAT(r.cli.out, !ContainsSubstring("keeps no colour tags"));
+        }
     }
 }
 
@@ -851,7 +920,8 @@ TEST_CASE("HLG from the ProRes frame header over colr 14 is processed as HLG", "
 
 // I6 (tc-plan §7.2): wide gamut (9/9/1) and a log curve (9/9/9) are processed as their codes under their tags - the colour pass holds
 // the codes read by the matrix of their tag, BT.2020 (by the height a 48-line frame would read BT.601), bit for bit: a flat frame keeps
-// its value through bicubic. The result is tagged as its passthrough would be (WrittenTags), the codes back within a code.
+// its value through bicubic. The result is tagged as its passthrough would be (WrittenTags), the codes back within a code; an HDR
+// master's records the source carries are not written - noted in the plan and the run (encode.records_dropped; review r2 of TC-2).
 TEST_CASE("Wide 9/9/1 and log 9/9/9 are processed as codes under their tags", "[integration][hdr][sdr1][process]") {
     const auto dir = Dir("codes");
     struct Case {
@@ -866,14 +936,23 @@ TEST_CASE("Wide 9/9/1 and log 9/9/9 are processed as codes under their tags", "[
         INFO(c.name);
         ClipSpec spec = Small();
         spec.color = c.tags;
+        spec.hdr.mastering = Mastering1000();
+        spec.hdr.light = Cll{1000, 400};
         const YuvCodes codes{600, 400, 700};
         const auto clip = WriteFlatClip(dir / (std::string(c.name) + ".mkv"), spec, FlatPicture{codes, {}});
+        REQUIRE(Summarize(clip).hdr.mdcv);
+        REQUIRE(Summarize(clip).hdr.cll);
         VideoDecoder probe(clip);
         REQUIRE(probe.Info().color.cls == c.cls);
         ProcessOptions o = OnlyStages(clip, dir / (std::string(c.name) + "_passes"), {"upscale"});
         o.settingsNote = false;
-        CHECK_FALSE(HasKey(PlanProcess(o).warnings, "convert.to_sdr"));
-        RunProcess(o);
+        const ProcessPlan plan = PlanProcess(o);
+        CHECK_FALSE(HasKey(plan.warnings, "convert.to_sdr"));
+        CHECK(HasKey(plan.warnings, "encode.records_dropped"));
+        const ProcessResult result = RunProcess(o);
+        CHECK(Has(result.warnings, "the source is no HDR (" + std::string(ClassWords(c.cls)) + "): its mastering display, light level not written"));
+        CHECK_FALSE(Summarize(o.output).hdr.mdcv);  // Matroska keeps both: none was written
+        CHECK_FALSE(Summarize(o.output).hdr.cll);
         const Manifest m = Manifest::Load(o.passesRoot / "color_sr");
         CHECK(m.colorspace == c.colorspace);
         CHECK(m.primaries == "bt2020");
@@ -1069,8 +1148,8 @@ TEST_CASE("A processed PQ result is checked back", "[integration][hdr][sdr1][pro
 }
 
 // I17 (tc-plan §7.2, ред. №1): frames of a PQ source turning SDR (ProRes headers 1/1/1 from frame 6) stop its processing at frame 6 -
-// (1) every stage that decodes them, in .mov and .mkv, before a result and leaving no pass cut there (the same run stops again: review r1
-// of TC-2); (2) the encode checks only the frames of its result: a pass of 4
+// (1) every stage that decodes them, in .mov and .mkv, before a result and leaving no pass cut there, both of depth's and flow's (the same
+// run stops again: reviews r1 / r2 of TC-2); (2) the encode checks only the frames of its result: a pass of 4
 // or 6 frames reused for the whole clip is encoded although the decoder goes on past it for the audio, 7 frames stop the stage;
 // (3) a direct encode of a full pass over such a source stops at frame 6. A legacy source keeps its warning (test_hdr_passthrough).
 TEST_CASE("Frames turning SDR stop processing of a PQ source at the first SDR frame; the encode checks the result's frames only",
@@ -1086,10 +1165,11 @@ TEST_CASE("Frames turning SDR stop processing of a PQ source at the first SDR fr
             VideoDecoder probe(clip);
             REQUIRE(ResolveColor(probe.Info()).FromHdr());
         }
-        for (const char* stage : {"scenes", "upscale", "nr", "fg"}) {
+        for (const char* stage : {"scenes", "upscale", "nr", "fg", "depth", "flow"}) {
             INFO(ext << " " << stage);
             ProcessOptions o = OnlyStages(clip, dir / (std::string(stage) + ext + "_passes"), {stage});
-            for (const char* p : {"nr.backend=stub", "fg.backend=blend", "fg.multiplier=2"}) ApplyParamSpec(o.stages, p);
+            // depth without its alignment's delay of 8 frames: frames 0-5 are written before frame 6, as flow's
+            for (const char* p : {"nr.backend=stub", "fg.backend=blend", "fg.multiplier=2", "depth.stabilize=none"}) ApplyParamSpec(o.stages, p);
             for (auto& st : o.stages) st.enabled = st.name == stage;
             // the stage's ColourClassChanged, as process says a stage's error
             const std::string stops = "process: stage '" + std::string(stage) + "' failed: " + stage + ": frame 6 and on are SDR";
@@ -1139,6 +1219,85 @@ TEST_CASE("Frames turning SDR stop processing of a PQ source at the first SDR fr
     } catch (const ColourClassChanged& e) {
         CHECK(e.change.index == 6);
         CHECK_THAT(std::string(e.what()), ContainsSubstring("encode: frame 6 and on are SDR"));
+    }
+}
+
+// I17 (4) (review r2 of TC-2): a standalone stage command - the GUI's «Запустить отдельно» runs them into the project's passes - stopped at
+// the first SDR frame leaves no pass cut there either (its RunX removes what it wrote, saying so); `process` on that folder stops again at
+// frame 6 instead of adopting a pass of 6 frames whole (an MKV: no frame count to find it short by).
+TEST_CASE("A standalone stage stopped by frames turning SDR leaves no pass cut there; process on its folder stops again",
+          "[integration][hdr][sdr1][cli][process]") {
+    const auto dir = Dir("turning_standalone");
+    ClipSpec spec = Small("prores_ks", "yuv422p10le", 10);
+    spec.color = Tags(9, 9, 16);
+    spec.frameColor = [](int64_t i) { return i < 6 ? Tags(9, 9, 16) : Tags(1, 1, 1); };
+    const auto clip = WriteFlatClip(dir / "turning.mkv", spec, FlatPicture{kGrey573, {}});
+    struct Cmd {
+        const char* stage;
+        std::vector<std::string> extra;
+    };
+    const std::vector<Cmd> cmds = {{"upscale", {"--backend", "bicubic"}},
+                                   {"nr", {"--backend", "stub", "--intensity", "0"}},
+                                   {"fg", {"--backend", "blend", "--multiplier", "2"}},
+                                   {"depth", {"--backend", "stub", "--stabilize", "none"}},  // no delay: frames 0-5 written before frame 6
+                                   {"flow", {"--backend", "stub", "--hwaccel", "none"}}};
+    for (const Cmd& c : cmds) {
+        INFO(c.stage);
+        const std::string stage = c.stage;
+        const auto root = dir / (stage + "_passes");
+        std::vector<std::string> args{stage, "--warp", "-i", clip.string(), "-o", root.string()};
+        args.insert(args.end(), c.extra.begin(), c.extra.end());
+        const CliRun r = RunAll(args, dir / (stage + ".log"));
+        INFO(r.out);
+        CHECK(r.code != 0);
+        CHECK_THAT(r.out, ContainsSubstring(stage + ": frame 6 and on are SDR"));
+        for (const auto& pass : StageFamilyPasses(stage)) {
+            INFO(pass);
+            CHECK_FALSE(std::filesystem::exists(root / pass));
+            CHECK_THAT(r.out, ContainsSubstring(stage + ": " + (root / pass).string() + " removed: cut at a frame of another colour class"));
+        }
+        ProcessOptions o = OnlyStages(clip, root, {stage});
+        for (const char* p : {"nr.backend=stub", "fg.backend=blend", "fg.multiplier=2", "depth.stabilize=none"}) ApplyParamSpec(o.stages, p);
+        for (auto& st : o.stages) st.enabled = st.name == stage;  // a parameter given turns its stage on
+        CHECK_THROWS_WITH(RunProcess(o), ContainsSubstring("process: stage '" + stage + "' failed: " + stage + ": frame 6 and on are SDR"));
+        CHECK_FALSE(std::filesystem::exists(o.output));
+    }
+}
+
+// Review r2 of TC-2: what a stage stopped at the first SDR frame removes is what its run changed - an unsigned incomplete pass it did not
+// touch stays as it was: the scene list of `dlssvid scenes --frames 4` (the analysis writes its pass after its last frame) and depth of
+// `dlssvid depth --frames 4`, which `process` completes in place and whose alignment delays its output by 8 frames - none written by frame 6.
+TEST_CASE("A stage stopped by frames turning SDR keeps the unsigned pass its run did not touch", "[integration][hdr][sdr1][cli][process]") {
+    const auto dir = Dir("turning_untouched");
+    ClipSpec spec = Small("prores_ks", "yuv422p10le", 10);
+    spec.color = Tags(9, 9, 16);
+    spec.frameColor = [](int64_t i) { return i < 6 ? Tags(9, 9, 16) : Tags(1, 1, 1); };
+    const auto clip = WriteFlatClip(dir / "turning.mov", spec, FlatPicture{kGrey573, {}});
+    const auto root = dir / "passes";
+    for (const std::vector<std::string>& c : std::vector<std::vector<std::string>>{{"scenes"}, {"depth", "--backend", "stub", "--warp"}}) {
+        std::vector<std::string> args = c;
+        args.insert(args.end(), {"-i", clip.string(), "-o", root.string(), "--frames", "4"});
+        const CliRun r = RunAll(args, dir / (c[0] + ".log"));
+        INFO(r.out);
+        REQUIRE(r.code == 0);
+    }
+    for (const char* stage : {"scenes", "depth"}) {
+        INFO(stage);
+        std::map<std::string, std::filesystem::file_time_type> before;
+        for (const auto& pass : StageFamilyPasses(stage)) {
+            REQUIRE(Manifest::Exists(root / pass));
+            REQUIRE(Manifest::Load(root / pass).fingerprint.empty());
+            before[pass] = std::filesystem::last_write_time(root / pass / Manifest::kFileName);
+        }
+        const ProcessOptions o = OnlyStages(clip, root, {stage});
+        REQUIRE(Decision(PlanProcess(o), stage).kind == "incomplete");  // completed in place: not retired before the run
+        CHECK_THROWS_WITH(RunProcess(o), ContainsSubstring("process: stage '" + std::string(stage) + "' failed: " + stage + ": frame 6 and on are SDR"));
+        for (const auto& pass : StageFamilyPasses(stage)) {
+            INFO(pass);
+            REQUIRE(Manifest::Exists(root / pass));
+            CHECK(std::filesystem::last_write_time(root / pass / Manifest::kFileName) == before[pass]);
+            CHECK(Manifest::Load(root / pass).frameCount == 4);
+        }
     }
 }
 

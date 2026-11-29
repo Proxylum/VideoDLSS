@@ -224,6 +224,9 @@ std::string TagValueName(std::string_view field, int value);
 // A file modified less than 2 s before its look is looked at again (as Sha256FileCached; a modification time ahead of the clock by more
 // than that counts as settled). Failures are answered (error) and cached, not thrown. At most 64 files, the least recently used dropped.
 FirstLookColor FirstLookCached(const std::filesystem::path& path, FirstLook how);
+// TASK-0082 (review r2 of TC-2): the look FirstLookCached holds for the file as it is now, without looking (nullopt: none, or not settled) -
+// a reader of frames (the viewport) reads the source's colour as the probe that looked did, without decoding again.
+std::optional<FirstLookColor> FirstLookIfCached(const std::filesystem::path& path, FirstLook how);
 int64_t FirstFrameDecodes();  // looks that decoded a frame (tests: the cache)
 int64_t FirstPacketPeeks();   // looks that read a packet
 

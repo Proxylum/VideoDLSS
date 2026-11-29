@@ -545,7 +545,8 @@ IUpscaler: dlss (NGX, по умолчанию) | trt (ONNX-модели чере
 - Метрики `passes/ImageMetrics` (PSNR Y/RGB, SSIM Y) и `dlssvid compare` — инструмент A/B для этапов 5–7. Видео `compare`
   читает в домене его кодов (`MeasureDecode()`, домен — `CodesPass()`; папку — по `colorspace` / `primaries` манифеста, TC-2):
   стороны разных доменов дают предупреждение, у кодов pq / hlg — строка о том, что Y взвешивает коды весами BT.709, JSON —
-  `domain`; у двух SDR-сторон сообщения и JSON прежние.
+  `domain`; у двух сторон SDR-пути (SDR-видео или пасс без `primaries`; пасс SDR BT.709 из HDR, `srgb` / `bt709`, к ним не
+  относится) сообщения и JSON прежние.
 
 ### Neural Rendering (этап 6)
 
@@ -836,7 +837,10 @@ dlssvid process ── ProcessRunner::RunProcess ── depth ─▶ flow ─▶
   `NoContainerTags` ещё в `Prepare`); ожидание доходит до публикации через `EncodeReport::expectColor`. `EncodePassToVideo` до
   создания файла сверяет цвет пасса с планом (`PassColourMismatch` и цветовой токен метки). Декодер следит за классом кадров
   (`ClassChange`): вне legacy-пути кадр другого класса останавливает стадии, `export` и кодирование на этом кадре
-  (`RequireOneColourClass`, `ColourClassChanged`), у legacy остаётся прежнее предупреждение в итоге. Заметки плана и итога (scope
+  (`RequireOneColourClass`, `ColourClassChanged`), у legacy остаётся прежнее предупреждение в итоге. Записанное стадией к этому
+  кадру `RunUpscale` / `RunNr` / `RunFg` / `RunDepth` / `RunFlow` удаляют сами (`WithoutClassChangeDebris`, `stages/StageColour.h`;
+  правило `ChangedByRun` из `pipeline/PassDebris`: только то, что прогон изменил), так что и у `process`, и у отдельных команд в MKV
+  (числа кадров нет) следующий запуск не примет пасс, обрезанный на этом кадре; `AnalyseScenes` пишет пасс после последнего кадра. Заметки плана и итога (scope
   `convert`): `ProcessingNotes` (`convert.to_sdr`, `convert.above_1000` — только PQ, `convert.twelve_bit`, `convert.full_range`,
   `convert.nr_curve_not_applied`) — только когда кодируется цветовой пасс; входы выключенной стадии (`CheckInputsColour`, ниже, в
   «Отпечатки и версии пассов»); при стадиях без цветового пасса — `encode.as_is` (с HDR / с тегами цвета). Направляющие:

@@ -259,7 +259,8 @@ void ApplyGuideColour(FlowStageOptions& options, const ColorPlan& plan) {
     if (!plan.legacy) options.estimator.extra["input"] = "abgr";  // OfaFlowEstimator::Init's spelling
 }
 
-FlowRunResult RunFlow(VideoDecoder& decoder, D3D12Device& device, FlowStageOptions options, int64_t maxFrames, const std::function<void(int64_t)>& progress) {
+namespace {
+FlowRunResult RunFlowWriting(VideoDecoder& decoder, D3D12Device& device, FlowStageOptions options, int64_t maxFrames, const std::function<void(int64_t)>& progress) {
     const auto& info = decoder.Info();
     const ColorPlan plan = ResolveColor(info);
     ApplyGuideColour(options, plan);  // TC-2: process, the standalone command and the GUI's stage run alike
@@ -290,6 +291,14 @@ FlowRunResult RunFlow(VideoDecoder& decoder, D3D12Device& device, FlowStageOptio
     r.estimator = raw->Estimator().Describe();
     pipeline.Shutdown();
     return r;
+}
+}  // namespace
+
+FlowRunResult RunFlow(VideoDecoder& decoder, D3D12Device& device, FlowStageOptions options, int64_t maxFrames, const std::function<void(int64_t)>& progress) {
+    std::vector<std::filesystem::path> dirs;  // the folders the run writes (FlowStage::RawDir / DlssDir)
+    if (!options.outputDir.empty()) dirs.push_back(options.outputDir / "mv_raw");
+    if (!options.outputDir.empty() && options.writeDlss) dirs.push_back(options.outputDir / "mv_dlss");
+    return WithoutClassChangeDebris("flow", dirs, [&] { return RunFlowWriting(decoder, device, std::move(options), maxFrames, progress); });
 }
 
 }  // namespace dlssvid

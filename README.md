@@ -372,13 +372,16 @@ colour pass of another reading is refused by the stage that reads it ("<pass> wa
 recompute it", or what it holds against what the source reads as); a depth or vectors pass of a stage off labelled with another
 reading is a plan error, an unlabelled one and a scene list of another reading are noted (they may be the user's own). Frames that
 turn another class part way (an SDR part joined to a PQ one) stop the processing of such a source at the first of them ("frame N and
-on are SDR (...), the source is processed as HDR PQ: cut the video at frame N; passthrough (no stages) keeps both parts"). Still
-refused before anything is hashed, saying what the source is and that `--passthrough` (the GUI's «Обработать · только кодирование»,
-every stage off) writes it as it is: PQ / HLG under other primaries (P3: with HDR results, a later version), a matrix the reading has
-no Y'CbCr for (ICtCp / BT.2020 CL, YCgCo …), a file whose layers disagree (SDR frame headers under a PQ `colr`). The viewport and the
-thumbnails still show an HDR source's codes without the transfer (the files are not affected). Passthrough keeps its effective tags -
-the matrix BT.2020 kept, an unspecified matrix / primaries of PQ / HLG, wide gamut and a log curve written as BT.2020 and a missing
-transfer of wide gamut as BT.709 (MP4 / MOV write `colr` only with all three) - and a PQ / HLG source's mastering display, light level
+on are SDR (...), the source is processed as HDR PQ: cut the video at frame N; passthrough (no stages) keeps both parts"); what the
+stage wrote of its passes by then is removed (`process` and the stage commands alike: a later run would adopt a pass cut there), a pass
+the run did not touch stays. Still refused before anything is hashed, saying what the source is and that `--passthrough` (the
+GUI's «Обработать · только кодирование», every stage off) writes it as it is: PQ / HLG under other primaries (P3: with HDR results, a
+later version), a matrix the reading has no Y'CbCr for (ICtCp / BT.2020 CL, YCgCo …), a file whose layers disagree (SDR frame headers
+under a PQ `colr`). The viewport and the thumbnails still show an HDR source's codes without the transfer (the files are not
+affected); a wide-gamut or log source they read by the matrix of its tag (BT.2020; before by the frame height), as `info` does.
+Passthrough keeps its effective tags - the matrix BT.2020 kept, an unspecified matrix / primaries of PQ / HLG, wide gamut and a log
+curve written as BT.2020 and a missing transfer of wide gamut as BT.709 (MP4 / MOV write `colr` only with all three) - and a PQ / HLG
+source's mastering display, light level
 and ambient viewing environment where the container has a field (another class's records - stale ones under an SDR grade - are noted
 and not written) (MP4 / MOV: `mdcv`, `clli`, `amve`; Matroska: MasteringMetadata, MaxCLL / MaxFALL, no ambient viewing environment);
 the result check reads them back. Notes in the plan, the result and the GUI's output card say what passthrough loses or assumes: Dolby
@@ -395,8 +398,8 @@ wrong. Not seen: an H.264 HLG part (by its VUI or an alternative transfer SEI) j
 or BT.709, a curve 1 / 6 / 14 / 15), decoded in software (FFmpeg 7.1.1's frame threads lose the SEI: such frames read as the same
 HLG). The HDR10 records reach the container only: FFmpeg 7.1.1's NVENC writes no SEI. `dlssvid info` says it too: `processing:` (SDR
 BT.709 from HDR, or the codes as they are under the source's tags; `not yet` - another gamut, with a later version; `not supported` -
-a matrix, layers that disagree, or refused in every mode), the `video:` line of an HDR source names the matrix by its tag (`bt2020`),
-and `hdr note:` (the HDR10 records go to the container only).
+a matrix, layers that disagree, or refused in every mode), the `video:` line of an HDR, wide-gamut or log source names the matrix by
+its tag (`bt2020`, before `bt709` / `bt601` by the frame height), and `hdr note:` (the HDR10 records go to the container only).
 
 **`export` and `compare` of an HDR source** (TASK-0082). `export` of a video writes an HDR source's PQ / HLG codes as they are by
 default (the manifest's `colorspace` `pq` / `hlg` with its `primaries`, P3 too; wide gamut and log as their codes under their tags),
@@ -407,7 +410,8 @@ wide gamut, log); a source whose processing stops (a matrix, layers that disagre
 pass folder is exported as it is: a folder of pq / hlg codes is refused for SDR with the hint `export --input <video> --preset
 comfyui` (under other primaries, P3, with the note that their SDR comes with HDR results). `compare` measures a video in its codes, so an HDR video and its exported codes agree; sides of different domains (an HDR
 video against an SDR result) are warned of - PSNR then measures the difference of the domains -, a side of pq / hlg codes adds a line
-that Y weighs them by BT.709, and `--json` names both domains (not for two SDR sides, which keep the old warning and JSON).
+that Y weighs them by BT.709, and `--json` names both domains (not for two sides of the SDR path - an SDR video or a pass without
+`primaries` -, which keep the old warning and JSON; a pass of SDR BT.709 from HDR, `srgb` / `bt709`, is not one).
 
 Paths may contain any letters: `dlssvid` and `dlssvid-gui` run with UTF-8 as their code page. The CLI prints UTF-8,
 so in a console with the OEM code page (866 on Russian Windows) Cyrillic in its output reads wrong; `chcp 65001` first.

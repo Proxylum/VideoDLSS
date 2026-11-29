@@ -50,6 +50,13 @@ ResultColourPlan PlanResultColour(const VideoStreamInfo& info, const std::string
 // off). Empty for an SDR source and for a stopped one.
 std::vector<PlanNote> ProcessingNotes(const ColorPlan& plan, const SourceColor& c, const nlohmann::json* nrParams);
 
+// TASK-0082 (review r2 of TC-2): a colour stage's preview video (`--video` of upscale / nr / fg; ApplyStageColour) by a result's container
+// rule: wide gamut and log codes into a container without colour tags (AVI, .m4v, MPEG-TS, raw streams) refused - ColourUnsupported
+// (NoContainerTags), the words of the result's refusal, before the preview's encoder opens; SDR BT.709 from HDR there with a codec that
+// writes no tags of its own (not NVENC) written with encode.untagged_matrix's warning in the log (a stage has no plan notes). Nothing for
+// an SDR source or without a preview. `where` starts the message.
+void RequirePreviewContainer(const ColorPlan& plan, const std::string& codec, const std::filesystem::path& video, const std::string& where);
+
 // The codec keeps the range in its own bitstream: the NVENC codecs (their VUI / sequence header) - and no other, an encoder outside the
 // table included (`--codec` takes any): FFmpeg's ProRes header has no range (its decoder says limited to every frame), FFV1 writes none.
 bool CodecKeepsRange(const std::string& codec);

@@ -308,11 +308,12 @@ void FgStage::Shutdown() {
     setup_ = false;
 }
 
-FgRunResult RunFg(VideoDecoder& decoder, D3D12Device& device, FgStageOptions options, int64_t maxFrames, const std::function<void(int64_t)>& progress, const nlohmann::json& params,
-                  const std::function<void(const FgRunResult&)>& onWritten) {
+namespace {
+FgRunResult RunFgWriting(VideoDecoder& decoder, D3D12Device& device, FgStageOptions options, int64_t maxFrames, const std::function<void(int64_t)>& progress,
+                         const nlohmann::json& params, const std::function<void(const FgRunResult&)>& onWritten) {
     const auto& info = decoder.Info();
     const ColorPlan plan = ResolveColor(info);
-    ApplyStageColour(options, plan, info);  // TC-2: process (its child process too), the standalone command and the GUI's stage run alike
+    ApplyStageColour(options, plan, info, "fg");  // TC-2: process (its child process too), the standalone command and the GUI's stage run alike
     options.fps = info.frameRate;
     // TASK-0073: the pixels of the colour FG reads (a pass of the build before may be square already) - process (its child process too) and
     // the standalone command alike
@@ -344,6 +345,14 @@ FgRunResult RunFg(VideoDecoder& decoder, D3D12Device& device, FgStageOptions opt
     if (onWritten) onWritten(r);
     pipeline.Shutdown();
     return r;
+}
+}  // namespace
+
+FgRunResult RunFg(VideoDecoder& decoder, D3D12Device& device, FgStageOptions options, int64_t maxFrames, const std::function<void(int64_t)>& progress, const nlohmann::json& params,
+                  const std::function<void(const FgRunResult&)>& onWritten) {
+    std::vector<std::filesystem::path> dirs;  // the folder the run writes (FgStage::OutDir)
+    if (!options.outputDir.empty()) dirs.push_back(options.outputDir / "color_fg");
+    return WithoutClassChangeDebris("fg", dirs, [&] { return RunFgWriting(decoder, device, std::move(options), maxFrames, progress, params, onWritten); });
 }
 
 }  // namespace dlssvid

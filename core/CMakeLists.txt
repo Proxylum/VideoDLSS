@@ -74,6 +74,7 @@ add_library(dlssvid_core STATIC
   pipeline/FgProcess.h pipeline/FgProcess.cpp
   pipeline/PassFingerprint.h pipeline/PassFingerprint.cpp
   pipeline/PassVersions.h pipeline/PassVersions.cpp
+  pipeline/PassDebris.h pipeline/PassDebris.cpp
   pipeline/Estimates.h pipeline/Estimates.cpp
   pipeline/SettingsNote.h pipeline/SettingsNote.cpp
   pipeline/ScenesPlan.h pipeline/ScenesPlan.cpp
