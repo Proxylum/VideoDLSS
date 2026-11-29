@@ -119,7 +119,8 @@ public:
     ColourStop colourStopAll() const { return colourStopAll_; }
     bool colourStopSaid() const { return colourStopSaid_; }
     ColourStop colourStopSaidKind() const { return colourStopSaidKind_; }  // what the plan error said (NoContainerTags: the output, not the stages)
-    // TASK-0079: the plan's notes in Russian (the source's, and passing it through what the output loses): a soft label, no blocker
+    // TASK-0079: the plan's notes in Russian (the source's, and passing it through what the output loses; TC-2: what processing does to
+    // it): a soft label, no blocker
     QStringList planNotes() const;
     // TASK-0076: whether a task or a preview runs or waits (ProjectTasks, from the queue): with a check of the model's, the viewport does
     // not hold NVDEC between frames meanwhile

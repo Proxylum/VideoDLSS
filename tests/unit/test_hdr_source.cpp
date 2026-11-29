@@ -1,12 +1,16 @@
 // TASK-0078 (HDR TB-1): what a source's colour is - the truth table, Dolby Vision, the layers, the first look's condition, the notes and
 // the lines `dlssvid info` prints. Pure functions: no file, no decoder.
 #include <catch2/catch_test_macros.hpp>
+#include <nlohmann/json.hpp>
 
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "convert/ColorPlan.h"
 #include "io/SourceColor.h"
+#include "pipeline/ResultColour.h"
+#include "stages/flow/FlowStage.h"
 
 using namespace dlssvid;
 
@@ -880,32 +884,47 @@ TEST_CASE("Written tags of an HDR passthrough are the effective ones with matrix
     CHECK_FALSE(written(Tags(9, 9, 16), Tags(1, 1, 1)).second);
 }
 
-TEST_CASE("A stopped ColorPlan throws ColourUnsupported from Colour Guide and ResultEncode but not from View MeasureDecode or the result tags", "[hdr]") {
+// TC-2 (TASK-0082): PQ under primaries the SDR reading does not convert (Display P3) is stopped as another gamut - the roles that would
+// process it throw; its codes are read (the viewport, compare, export's HDR branch) and passthrough writes it with its records.
+TEST_CASE("A plan stopped for another gamut throws from the processing roles, not from View MeasureDecode or Codes", "[hdr]") {
     VideoStreamInfo info;
     info.width = 1920;
     info.height = info.codedHeight = 1080;
     ColourLayers in;
-    in.stream = in.container = Tags(9, 9, 16);
+    in.stream = in.container = Tags(9, 12, 16);
     in.containerRecords.cll = Cll{1000, 400};
     info.color = SourceColorOf(in, "420", "hevc");
     const ColorPlan p = ResolveColor(info);
     CHECK_FALSE(p.legacy);
-    CHECK(p.process == ColourStop::NotYet);
+    CHECK(p.process == ColourStop::OtherGamut);
     CHECK(p.all == ColourStop::None);
+    CHECK(p.codes == ColourStop::None);  // its codes are read: export writes them under their primaries
     CHECK_THROWS_AS(p.Colour(), ColourUnsupported);
     CHECK_THROWS_AS(p.Guide(), ColourUnsupported);
     CHECK_THROWS_AS(p.ResultEncode(), ColourUnsupported);
-    CHECK_NOTHROW(p.View());
-    CHECK_NOTHROW(p.MeasureDecode());
-    CHECK(p.ResultTags().matrix == 9);
-    REQUIRE(p.ResultMeta().cll);
-    CHECK(*p.ResultMeta().cll == Cll{1000, 400});
+    CHECK_THROWS_AS(p.EncodeTags(), ColourUnsupported);
+    const ColorInfo codes{ColorMatrix::Bt2020, ColorRange::Limited};
+    CHECK(p.View() == codes);
+    CHECK(p.MeasureDecode() == codes);
+    CHECK(p.Codes() == codes);
+    CHECK(p.CodesPass() == PassColour{"pq", "smpte432"});
+    CHECK(p.ColourToken().empty());
+    CHECK(p.GuideToken().empty());
+    CHECK_FALSE(p.FromHdr());
+    CHECK_NOTHROW(RequireColour(p, ColourUse::Codes, "export: a.mkv"));
+    CHECK_NOTHROW(RequireColour(p, ColourUse::Passthrough, "process: a.mkv"));
+    CHECK_THROWS_AS(RequireColour(p, ColourUse::Process, "process: a.mkv"), ColourUnsupported);
+    CHECK(p.PassthroughTags().matrix == 9);
+    CHECK(p.PassthroughTags().primaries == 12);
+    REQUIRE(p.PassthroughMeta().cll);
+    CHECK(*p.PassthroughMeta().cll == Cll{1000, 400});
     try {
         (void)p.Colour();
+        FAIL("Colour() of a P3 PQ plan did not throw");
     } catch (const ColourUnsupported& e) {
-        CHECK(e.kind == ColourStop::NotYet);
+        CHECK(e.kind == ColourStop::OtherGamut);
         CHECK(e.cls == SourceClass::Pq);
-        CHECK(std::string(e.what()).find("processing of HDR PQ") != std::string::npos);
+        CHECK(std::string(e.what()).rfind("colour stages: HDR PQ under primaries smpte432 (", 0) == 0);
     }
     // the notes of plan level, scope source, of any class (an SDR base's Dolby Vision)
     ColourLayers sdr;
@@ -920,7 +939,7 @@ TEST_CASE("A stopped ColorPlan throws ColourUnsupported from Colour Guide and Re
     REQUIRE(legacy.notes.size() == 1);
     CHECK(legacy.notes[0].key == "source.dv_removed");
     CHECK(legacy.notes[0].scope == "source");
-    CHECK(legacy.ResultMeta().Empty());
+    CHECK(legacy.PassthroughMeta().Empty());
     // matrix 14: processing refused, passthrough allowed
     ColourLayers ictcp;
     ictcp.stream = ictcp.container = Tags(14, 9, 16);
@@ -930,15 +949,228 @@ TEST_CASE("A stopped ColorPlan throws ColourUnsupported from Colour Guide and Re
     CHECK(m.all == ColourStop::None);
     CHECK_NOTHROW(RequireColour(m, ColourUse::Passthrough, "x"));
     CHECK_THROWS_AS(RequireColour(m, ColourUse::Process, "x"), ColourUnsupported);
-    // wide gamut SDR: passthrough keeps its tags - no HDR promised (PQ says it)
-    CHECK(p.why.find("with its HDR") != std::string::npos);
+    // the words of a stop: another gamut keeps its HDR when passed through; a matrix stop of wide gamut SDR promises no HDR
+    CHECK(p.why.find("passthrough (no stages) writes it as it is, with its HDR") != std::string::npos);
+    ColourLayers wideCl;
+    wideCl.stream = wideCl.container = Tags(10, 9, 1);
+    info.color = SourceColorOf(wideCl, "420", "hevc");
+    const ColorPlan cl = ResolveColor(info);
+    CHECK(cl.process == ColourStop::Matrix);
+    CHECK(cl.why.find("passthrough (no stages) writes it as it is") != std::string::npos);
+    CHECK(cl.why.find("HDR") == std::string::npos);
+    // wide gamut SDR is no stop now: its codes are processed under its tags; a stale record of an HDR master is not carried
     ColourLayers wide;
     wide.stream = wide.container = Tags(9, 9, 1);
     wide.containerRecords.cll = Cll{1000, 400};  // a stale record of an HDR master: not the SDR grade's
     info.color = SourceColorOf(wide, "420", "hevc");
     const ColorPlan w = ResolveColor(info);
-    CHECK(w.ResultMeta().Empty());
-    CHECK(w.process == ColourStop::NotYet);
-    CHECK(w.why.find("writes it as it is, with its colour tags") != std::string::npos);
-    CHECK(w.why.find("HDR") == std::string::npos);
+    CHECK(w.PassthroughMeta().Empty());
+    CHECK(w.process == ColourStop::None);
+    CHECK(w.why.empty());
+    CHECK(w.Colour() == ColorInfo{ColorMatrix::Bt2020, ColorRange::Limited});
+}
+
+// TC-2 (TASK-0082): the frames of a source processed by its class turning to another class stop the processing of a source off the
+// legacy path at the first such frame (the decoder's ColorClassChange, made here by hand: no decoder); a legacy source keeps the warning
+// of before. A change seen with no first frame looked at (index 0: AV1 on NVDEC) says the frames are of the other class from the first.
+TEST_CASE("A class change stops processing of a non-legacy source only", "[hdr]") {
+    VideoStreamInfo info;
+    info.width = 1920;
+    info.height = info.codedHeight = 1080;
+    ColourLayers in;
+    in.stream = in.container = Tags(9, 9, 16);
+    info.color = SourceColorOf(in, "420", "hevc");
+    const ColorPlan pq = ResolveColor(info);
+    REQUIRE_FALSE(pq.legacy);
+    ColorClassChange toSdr;
+    toSdr.index = 6;
+    toSdr.from = SourceClass::Pq;
+    toSdr.to = SourceClass::Legacy;
+    toSdr.tags = Tags(1, 1, 1);
+    CHECK_NOTHROW(RequireOneColourClass(std::nullopt, pq, "upscale: a.mkv"));
+    try {
+        RequireOneColourClass(toSdr, pq, "upscale: a.mkv");
+        FAIL("frames turning SDR did not stop the processing of a PQ source");
+    } catch (const ColourClassChanged& e) {
+        CHECK(e.change.index == 6);
+        CHECK(e.change.to == SourceClass::Legacy);
+        CHECK(std::string(e.what()) ==
+              "upscale: a.mkv: frame 6 and on are SDR (matrix bt709, primaries bt709, transfer bt709, range tv), the source is processed as "
+              "HDR PQ: cut the video at frame 6; passthrough (no stages) keeps both parts");
+    }
+    ColorClassChange first = toSdr;
+    first.index = 0;
+    CHECK(ClassChangeStopText(first) ==
+          "the frames are SDR (matrix bt709, primaries bt709, transfer bt709, range tv) from the first one, the source is processed as HDR PQ "
+          "by its tags - its colours would be wrong; passthrough (no stages) writes it as it is");
+    CHECK_THROWS_AS(RequireOneColourClass(first, pq, "scenes: a.mkv"), ColourClassChanged);
+    // a legacy source: the warning of before, no stop
+    ColourLayers sdr;
+    sdr.stream = sdr.container = Tags(1, 1, 1);
+    info.color = SourceColorOf(sdr, "420", "hevc");
+    const ColorPlan legacy = ResolveColor(info);
+    REQUIRE(legacy.legacy);
+    ColorClassChange toPq;
+    toPq.index = 3;
+    toPq.from = SourceClass::Legacy;
+    toPq.to = SourceClass::Pq;
+    toPq.tags = Tags(9, 9, 16);
+    CHECK_NOTHROW(RequireOneColourClass(toPq, legacy, "upscale: a.mkv"));
+}
+
+// U20 (tc-plan §7.2, TASK-0082): the flow of a source off the SDR path reads its guide colour from the host frames - no GPU frame asked of
+// the decoder (NVDEC's NV12 frames are the codes, not the SDR picture) and OFA opened for ABGR8 ("abgr": the spelling its config parses;
+// its manifest says "abgr8"). Each half is checked on its own: with either one alone the manifest still says "abgr8" (OFA falls back to
+// ABGR without GPU frames and ignores them when opened for ABGR), so a GPU test sees only both dropped. The SDR path is as before.
+TEST_CASE("Flow of a non-legacy source opens OFA in ABGR8 and takes no GPU frames", "[hdr][flow]") {
+    VideoStreamInfo info;
+    info.width = 1920;
+    info.height = info.codedHeight = 1080;
+    auto planOf = [&](const RawTags& t) {
+        ColourLayers in;
+        in.stream = in.container = t;
+        info.color = SourceColorOf(in, "420", "hevc");
+        return ResolveColor(info);
+    };
+    // what the flow options hold after the fill: OFA's keys of the command or the project stay as they were
+    auto applied = [](const ColorPlan& plan) {
+        FlowStageOptions o;
+        o.estimator.extra["perf_level"] = "medium";
+        o.estimator.extra["grid"] = 2;
+        ApplyGuideColour(o, plan);
+        return o;
+    };
+    const nlohmann::json userKeys = {{"perf_level", "medium"}, {"grid", 2}};
+    nlohmann::json abgrKeys = userKeys;
+    abgrKeys["input"] = "abgr";
+
+    const ColorPlan pq = planOf(Tags(9, 9, 16));
+    REQUIRE_FALSE(pq.legacy);
+    CHECK_FALSE(FlowTakesGpuFrames(pq, true));
+    CHECK_FALSE(FlowTakesGpuFrames(pq, false));
+    const FlowStageOptions pqFlow = applied(pq);
+    CHECK(pqFlow.color == pq.Guide());
+    CHECK(pqFlow.color.convert == Convert::HdrToSdr1);  // the SDR picture, not the PQ codes
+    CHECK(pqFlow.estimator.extra == abgrKeys);
+
+    // wide gamut: codes under its tags, no conversion - still off the SDR path (its own guide token): ABGR8 as well
+    const ColorPlan wide = planOf(Tags(9, 9, 1));
+    REQUIRE_FALSE(wide.legacy);
+    CHECK_FALSE(FlowTakesGpuFrames(wide, true));
+    const FlowStageOptions wideFlow = applied(wide);
+    CHECK(wideFlow.color == (ColorInfo{ColorMatrix::Bt2020, ColorRange::Limited}));
+    CHECK(wideFlow.estimator.extra == abgrKeys);
+
+    // a stopped source (ICtCp): no guide colour at all
+    const ColorPlan ictcp = planOf(Tags(14, 9, 16));
+    REQUIRE(ictcp.process == ColourStop::Matrix);
+    CHECK_FALSE(FlowTakesGpuFrames(ictcp, true));
+    CHECK_THROWS_AS(applied(ictcp), ColourUnsupported);
+
+    // SDR: NVDEC frames whenever the decoder hands them out, the decode matrix of before, OFA's input left to OFA (NV12)
+    const ColorPlan sdr = planOf(Tags(1, 1, 1));
+    REQUIRE(sdr.legacy);
+    CHECK(FlowTakesGpuFrames(sdr, true));
+    CHECK_FALSE(FlowTakesGpuFrames(sdr, false));
+    const FlowStageOptions sdrFlow = applied(sdr);
+    CHECK(sdrFlow.color == ColorInfoFromStream(info));
+    CHECK(sdrFlow.estimator.extra == userKeys);
+}
+
+// U22 (tc-plan §7.2, TASK-0082): the notes of what processing does to a source off the SDR path (scope "convert"). Highlights above
+// 1000 nits only of PQ (its EETF takes a peak of 1000 nits; HLG's OOTF peaks at 1000 - nothing is clipped, D25): above, not at, 1000 by
+// MaxCLL or by the mastering display. 12 bits in half-float passes, the full range kept, NR's input curve not applied to SDR from HDR. An
+// SDR source and a stopped one get none; wide gamut gets no SDR words.
+TEST_CASE("Processing notes: above 1000 nits for PQ only, 12 bits, full range, SDR from HDR", "[hdr]") {
+    VideoStreamInfo info;
+    info.width = 1920;
+    info.height = info.codedHeight = 1080;
+    // the source of tags `t` and records, at `bits` bits; the notes' keys with NR's parameters `nr` (null: NR off)
+    struct Source {
+        RawTags tags;
+        std::optional<Mdcv> mdcv;
+        std::optional<Cll> cll;
+        int bits = 10;
+    };
+    auto notesOf = [&](const Source& s, const nlohmann::json* nr = nullptr) {
+        ColourLayers in;
+        in.stream = in.container = s.tags;
+        in.containerRecords.mdcv = s.mdcv;
+        in.containerRecords.cll = s.cll;
+        info.color = SourceColorOf(in, "420", "hevc");
+        info.color.bitDepth = s.bits;
+        return ProcessingNotes(ResolveColor(info), info.color, nr);
+    };
+    auto keys = [&](const Source& s, const nlohmann::json* nr = nullptr) {
+        std::vector<std::string> k;
+        for (const PlanNote& n : notesOf(s, nr)) {
+            CHECK(n.scope == "convert");
+            CHECK_FALSE(n.text.empty());
+            k.push_back(n.key);
+        }
+        return k;
+    };
+    using Keys = std::vector<std::string>;
+    // the mastering display of a 1000- and a 4000-nit grade (BT.2020, D65)
+    auto mastering = [](int maxNits) {
+        Mdcv m;
+        const int xy[3][2] = {{35400, 14600}, {8500, 39850}, {6550, 2300}};
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 2; ++j) m.primaries[i][j] = {xy[i][j], 50000};
+        m.white[0] = {15635, 50000};
+        m.white[1] = {16450, 50000};
+        m.minLum = {1, 10000};
+        m.maxLum = {maxNits * 10000, 10000};
+        m.hasPrimaries = m.hasLuminance = true;
+        return m;
+    };
+    const RawTags pq = Tags(9, 9, 16), hlg = Tags(9, 9, 18);
+
+    // SDR from HDR: the result's words, exactly
+    const std::vector<PlanNote> plain = notesOf({pq});
+    REQUIRE(plain.size() == 1);
+    CHECK(plain[0] == PlanNote{"convert.to_sdr", "note", "convert",
+                               "the result is SDR BT.709 from HDR PQ (BT.2390 EETF, peak 1000 nits, white 203 nits), tagged bt709 with the source's range; "
+                               "passthrough (no stages) keeps the HDR"});
+    CHECK(keys({hlg}) == Keys{"convert.to_sdr"});
+    CHECK(notesOf({hlg})[0].text.find("from HDR HLG (") != std::string::npos);
+
+    // above 1000 nits: MaxCLL or the mastering display above 1000, never at it; PQ only
+    CHECK(keys({pq, std::nullopt, Cll{1000, 400}}) == Keys{"convert.to_sdr"});
+    CHECK(keys({pq, std::nullopt, Cll{1001, 400}}) == Keys{"convert.to_sdr", "convert.above_1000"});
+    CHECK(keys({pq, std::nullopt, Cll{4000, 400}}) == Keys{"convert.to_sdr", "convert.above_1000"});
+    CHECK(keys({pq, mastering(1000)}) == Keys{"convert.to_sdr"});
+    CHECK(keys({pq, mastering(4000)}) == Keys{"convert.to_sdr", "convert.above_1000"});
+    CHECK(keys({pq, mastering(1000), Cll{1000, 400}}) == Keys{"convert.to_sdr"});
+    const std::vector<PlanNote> bright = notesOf({pq, mastering(4000), Cll{4000, 400}});
+    REQUIRE(bright.size() == 2);
+    CHECK(bright[1].level == "warning");  // a loss: the highlights go to white
+    CHECK(bright[1].text ==
+          "the source is brighter than 1000 nits (mastered up to 4000 nits, MaxCLL 4000): the SDR reading takes a peak of 1000 nits - brighter highlights "
+          "are clipped to white");
+    CHECK(keys({hlg, mastering(4000), Cll{4000, 400}}) == Keys{"convert.to_sdr"});  // HLG: its OOTF peaks at 1000 nits
+
+    // 12 bits and more; the full range
+    CHECK(keys({pq, std::nullopt, std::nullopt, 12}) == Keys{"convert.to_sdr", "convert.twelve_bit"});
+    CHECK(notesOf({pq, std::nullopt, std::nullopt, 12})[1].text == "the source has 12 bits: passes (EXR half) keep about 11 bits");
+    CHECK(keys({pq, std::nullopt, std::nullopt, 16}) == Keys{"convert.to_sdr", "convert.twelve_bit"});
+    CHECK(keys({pq, std::nullopt, std::nullopt, 0}) == Keys{"convert.to_sdr"});  // the depth not known: no note
+    CHECK(keys({Tags(9, 9, 16, 2)}) == Keys{"convert.to_sdr", "convert.full_range"});
+    // processing keeps it; the tag is the file's (ProRes, MOV's nclc and AVI keep no range: encode.range_lost) - not claimed here
+    CHECK(notesOf({Tags(9, 9, 16, 2)})[1].text == "the source is full range: processing keeps it (a codec or container that keeps no range is warned of)");
+
+    // NR's input curve: not applied to SDR from HDR - said when another one than srgb was asked
+    const nlohmann::json nrPq = {{"input_transfer", "pq"}}, nrSrgb = {{"input_transfer", "srgb"}}, nrDefault = nlohmann::json::object();
+    CHECK(keys({pq}, &nrPq) == Keys{"convert.to_sdr", "convert.nr_curve_not_applied"});
+    CHECK(notesOf({pq}, &nrPq)[1].text == "nr: the input transfer pq is not applied - its frames are SDR BT.709 from HDR already");
+    CHECK(keys({pq}, &nrSrgb) == Keys{"convert.to_sdr"});
+    CHECK(keys({pq}, &nrDefault) == Keys{"convert.to_sdr"});
+
+    // wide gamut and log: their codes, no SDR words, no NR note; 12 bits and the full range all the same
+    CHECK(keys({Tags(9, 9, 1, 2), std::nullopt, std::nullopt, 12}, &nrPq) == Keys{"convert.twelve_bit", "convert.full_range"});
+    CHECK(keys({Tags(9, 9, 9)}, &nrPq).empty());
+    // an SDR source (the legacy path) and a stopped one (P3 PQ, ICtCp): nothing
+    CHECK(keys({Tags(1, 1, 1, 2), std::nullopt, std::nullopt, 12}, &nrPq).empty());
+    CHECK(keys({Tags(9, 12, 16), mastering(4000), Cll{4000, 400}, 12}, &nrPq).empty());
+    CHECK(keys({Tags(14, 9, 16, 2)}).empty());
 }

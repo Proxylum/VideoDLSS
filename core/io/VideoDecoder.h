@@ -225,6 +225,11 @@ public:
         // TASK-0078: a look at the first frame (or packet) for the colour where the tags hint at HDR (NeedsFirstLook, cached per file:
         // FirstLookCached). Off for a reader that needs no colour - the result check, the thumbnails.
         bool colorProbe = true;
+        // TASK-0082 (review r2 of TC-2): with colorProbe off, the look already cached for the file (FirstLookIfCached) is taken - a reader
+        // of frames whose colour is a probe's (the viewport: FrameStore::ProbeSourceLook of the source and the result before the sources
+        // are set - the GUI's AppModel::reloadSources, `dlssvid render`) reads the video as that probe did (a mixed signalling video:
+        // its first frame's class, not the codec parameters'), never decoding a frame for it. No class observer.
+        bool colorFromCache = false;
     };
     static Options Probe() {
         Options o;
@@ -292,7 +297,7 @@ public:
 
 private:
     Rational IndexRate() const { return indexRate_.num > 0 && indexRate_.den > 0 ? indexRate_ : info_.frameRate; }
-    void ReadColour(bool look, const RawTags& container);  // TASK-0078: info_.color, once the stream is known and codec_ open
+    void ReadColour(bool look, bool cached, const RawTags& container);  // TASK-0078: info_.color, once the stream is known and codec_ open
     AVCodecContext* OpenCodec(AVBufferRef* device) const;  // a codec context for the video stream: on `device`, else software threads
     void StartNvdec();  // a hardware-only decoder before its first packet: check the GPU, create the device, reopen codec_ on it
     // CheckAv, with ENOSYS of a hardware-only decoder as the refusal it is (kept: refused_); pts - of the packet just sent, if any

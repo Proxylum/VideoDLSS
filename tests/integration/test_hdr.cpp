@@ -14,10 +14,13 @@
 #include <vector>
 
 #include "TestClips.h"
+#include "convert/ColorConvert.h"
+#include "convert/ColorPlan.h"
 #include "gpu/D3D12Device.h"
 #include "io/SourceColor.h"
 #include "io/VideoDecoder.h"
 #include "io/VideoEncoder.h"
+#include "passes/formats/PngIO.h"
 #include "viewport/FrameStore.h"
 #include "viewport/ViewportProxy.h"
 #include "util/Log.h"
@@ -64,24 +67,7 @@ bool HaveNvidia() {
     return !dev.IsWarp() && dev.IsNvidia();
 }
 
-RawTags Tags(int m, int p, int t, int range = 1) { return RawTags{m, p, t, range, 0}; }
-
-// BT.2020 primaries, D65, 0.0001-1000 cd/m2 - in MP4 / MOV's units (1/50000, 1/10000): exact through mdcv
-Mdcv Mastering1000() {
-    Mdcv m;
-    m.primaries[0][0] = {35400, 50000};
-    m.primaries[0][1] = {14600, 50000};
-    m.primaries[1][0] = {8500, 50000};
-    m.primaries[1][1] = {39850, 50000};
-    m.primaries[2][0] = {6550, 50000};
-    m.primaries[2][1] = {2300, 50000};
-    m.white[0] = {15635, 50000};
-    m.white[1] = {16450, 50000};
-    m.minLum = {1, 10000};
-    m.maxLum = {10000000, 10000};
-    m.hasPrimaries = m.hasLuminance = true;
-    return m;
-}
+// Tags and Mastering1000 (BT.2020 primaries, D65, 0.0001-1000 cd/m2, exact through mdcv): TestClips.h (TASK-0082)
 
 // Matroska stores the values as floats (matroskadec reads them back through av_d2q): equal within its rounding
 bool Near(const Mdcv& a, const Mdcv& b) {
@@ -586,6 +572,129 @@ TEST_CASE("The viewport reads frames without a colour look", "[integration][hdr]
     REQUIRE(source);
     CHECK(FirstFrameDecodes() == decodes);
     CHECK(FirstPacketPeeks() == peeks);
+}
+
+// TASK-0082 (review r2 of TC-2): the viewport reads a source as the probe that looked at it (AppModel's) - by the look it cached, still
+// without one of its own. Mixed signalling (I24's clip: SDR frame headers under a PQ colr) is LayersDiffer to the probe, its View() the
+// matrix by the height (BT.601 at 48 lines); by the codec parameters alone it would be PQ codes read by BT.2020.
+TEST_CASE("The viewport reads a mixed-signalling source by the first look its probe cached", "[integration][hdr][cache]") {
+    const auto dir = Dir("viewport_mixed");
+    ClipSpec s = Small("prores_ks", "yuv422p10le");
+    s.color = Tags(9, 9, 16);
+    s.frameColor = [](int64_t) { return Tags(1, 1, 1); };
+    const auto clip = WriteClip(dir / "mixed.mov", s);
+    SetOld(clip, std::chrono::minutes(60));
+    const auto tagsOnly = FrameStore::VideoSource("source", clip);  // nothing cached yet: the tags alone, as before
+    REQUIRE(tagsOnly);
+    CHECK(tagsOnly->color.matrix == ColorMatrix::Bt2020);
+    VideoDecoder probe(clip, VideoDecoder::Probe());
+    const ColorPlan plan = ResolveColor(probe.Info());
+    REQUIRE(plan.codes == ColourStop::LayersDiffer);
+    REQUIRE(plan.View().matrix != ColorMatrix::Bt2020);
+    const int64_t decodes = FirstFrameDecodes(), peeks = FirstPacketPeeks();
+    const auto source = FrameStore::VideoSource("source", clip);
+    REQUIRE(source);
+    CHECK(source->color == plan.View());
+    CHECK(FirstFrameDecodes() == decodes);  // the probe's look, none of its own
+    CHECK(FirstPacketPeeks() == peeks);
+}
+
+// TC-2 review r4: `dlssvid render` reads a source as the GUI's viewport does - it takes the source's first look before it sets the
+// sources (FrameStore::ProbeSourceLook) - so a mixed-signalling source (I24's clip, flat) renders by its probe's View(), not through the
+// BT.2020 matrix of its codec parameters, with --proxy off as with --proxy build (whose proxy check probes the source on its own); a PQ
+// source by BT.2020 either way. Each render is a process of its own: nothing cached before it. Cb = Cr = 0.2: G' 0.45 by BT.2020, 0.39 by
+// BT.601, 0.47 by BT.709.
+TEST_CASE("dlssvid render reads a mixed-signalling source as its probe does, with --proxy off and build",
+          "[integration][hdr][cache][cli][viewport][regression]") {
+    const auto dir = Dir("render_mixed");
+    const YuvCodes codes{590, 691, 691};
+    ClipSpec mixedSpec = Small("prores_ks", "yuv422p10le");
+    mixedSpec.color = Tags(9, 9, 16);
+    mixedSpec.frameColor = [](int64_t) { return Tags(1, 1, 1); };
+    const auto mixed = WriteFlatClip(dir / "mixed.mov", mixedSpec, FlatPicture{codes, {}});
+    const auto pq = WriteFlatClip(dir / "pq.mkv", PqFfv1Spec(), FlatPicture{codes, {}});
+    auto u8 = [](float v) { return static_cast<int>(std::lround(std::clamp(v, 0.f, 1.f) * 255.f)); };
+    for (const auto& clip : {mixed, pq}) {
+        INFO(clip.filename().string());
+        SetOld(clip, std::chrono::minutes(60));  // settled: the render's look is cached for its viewport
+        VideoDecoder probe(clip, VideoDecoder::Probe());
+        const ColorPlan plan = ResolveColor(probe.Info());
+        const ColorInfo shown = plan.View();
+        const bool isMixed = clip == mixed;
+        if (isMixed) {
+            REQUIRE(plan.codes == ColourStop::LayersDiffer);
+            REQUIRE(shown.matrix != ColorMatrix::Bt2020);
+        } else {
+            REQUIRE(plan.codes == ColourStop::None);
+            REQUIRE(shown.matrix == ColorMatrix::Bt2020);
+        }
+        const CpuFrame frame = DecodeAll(clip).at(0);
+        const PassImage want = YuvToRgb(frame, shown, PixelType::F16);
+        const PassImage byTags = YuvToRgb(frame, ColorInfo{ColorMatrix::Bt2020, ColorRange::Limited}, PixelType::F16);
+        if (isMixed) CHECK(std::abs(u8(want.Get(32, 24, 1)) - u8(byTags.Get(32, 24, 1))) > 8);  // the precondition: the tags' reading differs
+        for (const char* proxy : {"off", "build"}) {
+            INFO("--proxy " << proxy);
+            const std::string name = clip.stem().string() + "_" + proxy;
+            const auto png = dir / (name + ".png");
+            const CliRun r = RunAll({"render", "--warp", "-i", clip.string(), "--passes", (dir / (name + "_passes")).string(), "--frame", "0", "--proxy", proxy,
+                                     "-o", png.string()},
+                                    dir / (name + ".log"));
+            INFO(r.out);
+            REQUIRE(r.code == 0);
+            const PassImage img = ReadPng(png);
+            REQUIRE(img.width == 64);
+            REQUIRE(img.height == 48);
+            for (uint32_t ch = 0; ch < 3; ++ch) {
+                INFO("channel " << ch << ": " << img.Get(32, 24, ch) << ", want " << u8(want.Get(32, 24, ch)));
+                CHECK(std::abs(static_cast<int>(img.Get(32, 24, ch)) - u8(want.Get(32, 24, ch))) <= 1);
+            }
+        }
+    }
+}
+
+// TC-2 review r10: the result video is read as its probe does too - `dlssvid render` takes the result's first look before it sets the
+// sources, as the source's (FrameStore::VideoSource takes a cached look for every video, and --proxy build's proxy check probes the
+// result on its own: without that probe --proxy off read the result by the BT.2020 matrix of its tags, --proxy build by its look). I24's
+// clip (flat) as --result, an SDR source: the result's pixel is its probe's View() with --proxy off as with --proxy build. Cb = Cr = 0.2:
+// G' 0.45 by BT.2020, 0.39 by BT.601.
+TEST_CASE("dlssvid render reads a mixed-signalling result as its probe does, with --proxy off and build",
+          "[integration][hdr][cache][cli][viewport][regression]") {
+    const auto dir = Dir("render_mixed_result");
+    const YuvCodes codes{590, 691, 691};
+    ClipSpec mixedSpec = Small("prores_ks", "yuv422p10le");
+    mixedSpec.color = Tags(9, 9, 16);
+    mixedSpec.frameColor = [](int64_t) { return Tags(1, 1, 1); };
+    const auto mixed = WriteFlatClip(dir / "mixed.mov", mixedSpec, FlatPicture{codes, {}});
+    const auto sdr = WriteFlatClip(dir / "sdr.mkv", PqFfv1Spec({}, Tags(1, 1, 1)), FlatPicture{YuvCodes{400, 512, 512}, {}});
+    SetOld(mixed, std::chrono::minutes(60));  // settled: the render's look is cached for its viewport
+    SetOld(sdr, std::chrono::minutes(60));
+    auto u8 = [](float v) { return static_cast<int>(std::lround(std::clamp(v, 0.f, 1.f) * 255.f)); };
+    VideoDecoder probe(mixed, VideoDecoder::Probe());
+    const ColorPlan plan = ResolveColor(probe.Info());
+    REQUIRE(plan.codes == ColourStop::LayersDiffer);
+    const ColorInfo shown = plan.View();
+    REQUIRE(shown.matrix != ColorMatrix::Bt2020);
+    const CpuFrame frame = DecodeAll(mixed).at(0);
+    const PassImage want = YuvToRgb(frame, shown, PixelType::F16);
+    const PassImage byTags = YuvToRgb(frame, ColorInfo{ColorMatrix::Bt2020, ColorRange::Limited}, PixelType::F16);
+    CHECK(std::abs(u8(want.Get(32, 24, 1)) - u8(byTags.Get(32, 24, 1))) > 8);  // the precondition: the tags' reading differs
+    for (const char* proxy : {"off", "build"}) {
+        INFO("--proxy " << proxy);
+        const std::string name = std::string("result_") + proxy;
+        const auto png = dir / (name + ".png");
+        const CliRun r = RunAll({"render", "--warp", "-i", sdr.string(), "--result", mixed.string(), "--source", "result", "--passes",
+                                 (dir / (name + "_passes")).string(), "--frame", "0", "--proxy", proxy, "-o", png.string()},
+                                dir / (name + ".log"));
+        INFO(r.out);
+        REQUIRE(r.code == 0);
+        const PassImage img = ReadPng(png);
+        REQUIRE(img.width == 64);
+        REQUIRE(img.height == 48);
+        for (uint32_t ch = 0; ch < 3; ++ch) {
+            INFO("channel " << ch << ": " << img.Get(32, 24, ch) << ", want " << u8(want.Get(32, 24, ch)));
+            CHECK(std::abs(static_cast<int>(img.Get(32, 24, ch)) - u8(want.Get(32, 24, ch))) <= 1);
+        }
+    }
 }
 
 TEST_CASE("A first look decodes frames an edit list discards: a cut made by stream copy", "[integration][hdr][gpu]") {

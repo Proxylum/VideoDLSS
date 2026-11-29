@@ -1,6 +1,8 @@
 // TASK-0079 (HDR step TB-2): an HDR / wide-gamut source passed through as it is - its effective tags (filled where unsaid), its HDR
 // records within the container, notes of what is lost -, its processing stopped before anything is hashed, a part of other colour
 // warned of, an SDR source on the legacy path as before. CPU cases on FFV1 / ProRes (WARP for the passthrough's GPU stage).
+// TASK-0082 (TC-2): PQ and HLG are processed now (as SDR from HDR: test_hdr_sdr1.cpp) - the refusals here are those TC-2 keeps: ICtCp,
+// PQ under other primaries, mixed signalling (I19, I24); `info` says what processing gives (I20).
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <nlohmann/json.hpp>
@@ -57,50 +59,7 @@ CliRun RunAll(const std::vector<std::string>& args, const std::filesystem::path&
     return r;
 }
 
-RawTags Tags(int m, int p, int t, int range = 1) { return RawTags{m, p, t, range, 0}; }
-
-Mdcv Mastering1000() {
-    Mdcv m;
-    m.primaries[0][0] = {35400, 50000};
-    m.primaries[0][1] = {14600, 50000};
-    m.primaries[1][0] = {8500, 50000};
-    m.primaries[1][1] = {39850, 50000};
-    m.primaries[2][0] = {6550, 50000};
-    m.primaries[2][1] = {2300, 50000};
-    m.white[0] = {15635, 50000};
-    m.white[1] = {16450, 50000};
-    m.minLum = {1, 10000};
-    m.maxLum = {10000000, 10000};
-    m.hasPrimaries = m.hasLuminance = true;
-    return m;
-}
-
-ClipSpec Small(const char* codec = "ffv1", const char* pixFmt = "yuv420p10le", int frames = 4) {
-    ClipSpec s;
-    s.width = 64;
-    s.height = 48;
-    s.frames = frames;
-    s.codec = codec;
-    s.pixFmt = pixFmt;
-    return s;
-}
-
-std::filesystem::path PqFfv1(const std::filesystem::path& dir, const char* name, ClipHdr hdr = {}, RawTags tags = Tags(9, 9, 16)) {
-    ClipSpec s = Small();
-    s.color = tags;
-    s.hdr = hdr;
-    return WriteClip(dir / name, s);
-}
-
-std::filesystem::path HlgProRes(const std::filesystem::path& dir, const char* name) {
-    ClipSpec s = Small("prores_ks", "yuv422p10le");
-    s.color = Tags(9, 9, 14);
-    s.frameColor = [](int64_t) { return Tags(9, 9, 18); };
-    s.hdr.mastering = Mastering1000();
-    s.hdr.light = Cll{1000, 400};
-    s.hdr.ambient = Amve{{3140000, 10000}, {15635, 50000}, {16450, 50000}};
-    return WriteClip(dir / name, s);
-}
+// Tags, Mastering1000, Small, PqFfv1 and HlgProRes: TestClips.h (TASK-0082 moved them there for the TC-2 tests)
 
 ProcessOptions Passthrough(const std::filesystem::path& in, const std::filesystem::path& out, const char* codec) {
     ProcessOptions o;
@@ -404,79 +363,116 @@ TEST_CASE("HDR passthrough into 8 bits warns of banding: h264_nvenc planned, FFV
     CHECK(Has(r.warnings, "HDR in 8 bits"));
 }
 
-TEST_CASE("Processing a PQ source is refused before hashing: process upscale depth flow fg nr scenes export, and process --project with -i",
-          "[integration][hdr][process][cli]") {
+// I19 (TASK-0082, HDR step TC-2; tc-plan §7.2): TB-2's refusal of PQ moved to the sources TC-2 still does not process - ICtCp (a matrix
+// the reading has no Y'CbCr for) and PQ under other primaries (P3: no SDR reading of that gamut yet). Each command refuses before any hash
+// and writes nothing; export of the P3 one is no processing - it writes its codes under their primaries.
+TEST_CASE("ICtCp and other-gamut PQ: processing refused before hashing in every command; export takes P3 codes", "[integration][hdr][process][cli]") {
     const auto dir = Dir("refused");
-    const auto pq = PqFfv1(dir, "pq.mkv");
-    const std::string p = pq.string();
-    // a scenes pass of an SDR clip in the root the PQ run is pointed at: kept where it is (not retired to the history)
+    // a scenes pass of an SDR clip in the root the stopped runs are pointed at: kept where it is (not retired to the history)
     ClipSpec sdr = Small("ffv1", "yuv420p");
     const auto sdrClip = WriteClip(dir / "sdr.mkv", sdr);
     REQUIRE(RunAll({"scenes", "-i", sdrClip.string(), "-o", (dir / "sc").string()}, dir / "scenes_sdr.log").code == 0);
     const std::vector<std::string> scenesBefore = FilesUnder(dir / "sc");
     REQUIRE_FALSE(scenesBefore.empty());
+    struct Source {
+        std::string name;
+        std::filesystem::path clip;
+        std::string why;  // the start of the refusal after "<where><clip>: "
+    };
+    const std::vector<Source> sources = {
+        {"ictcp", PqFfv1(dir, "ictcp.mkv", {}, Tags(14, 9, 16)), "matrix ictcp (HDR PQ ("},
+        {"p3", PqFfv1(dir, "p3.mkv", {}, Tags(9, 12, 16)), "HDR PQ under primaries smpte432 ("},
+    };
     struct Case {
         std::vector<std::string> args;
         std::string where;
     };
-    const std::vector<Case> cases = {
-        {{"process", "-i", p, "-o", (dir / "r.mkv").string(), "--warp", "--codec", "ffv1", "--stages", "upscale", "--param", "upscale.backend=bicubic"}, "process: "},
-        {{"upscale", "-i", p, "-o", (dir / "up").string(), "--warp", "--backend", "bicubic"}, "upscale: "},
-        {{"depth", "-i", p, "-o", (dir / "d").string(), "--warp"}, "depth: "},
-        {{"flow", "-i", p, "-o", (dir / "f").string(), "--warp"}, "flow: "},
-        {{"fg", "-i", p, "-o", (dir / "fg").string(), "--warp"}, "fg: "},
-        {{"nr", "-i", p, "-o", (dir / "nr").string(), "--warp"}, "nr: "},
-        // from a colour pass (--start past the warm-up): the frames would be processed in that colour all the same
-        {{"nr", "-i", p, "-o", (dir / "nr2").string(), "--warp", "--color-dir", (dir / "no_pass").string(), "--start", "1"}, "nr: "},
-        {{"scenes", "-i", p, "-o", (dir / "sc").string()}, "scenes: "},
-        {{"export", "-i", p, "-o", (dir / "ex").string(), "--range", "0-1"}, "export: "},
-        // through Prepare (no CLI check of its own): refused before the hash too
-        {{"bench", "-i", p, "--warp", "--frames", "2", "--codec", "ffv1", "--stages", "upscale", "--param", "upscale.backend=bicubic"}, "process: "},
-    };
-    for (const Case& c : cases) {
-        std::vector<std::string> verbose = c.args;
-        verbose.insert(verbose.begin(), "-v");  // the debug log says each hash: none before the refusal
-        const auto run = RunAll(verbose, dir / (c.args[0] + std::to_string(&c - cases.data()) + ".log"));
-        INFO(run.out);
-        CHECK_THAT(run.out, !ContainsSubstring("hashing"));
-        CHECK(run.code != 0);
-        CHECK_THAT(run.out, ContainsSubstring(c.where + p + ": processing of HDR PQ"));
-        CHECK_THAT(run.out, ContainsSubstring("passthrough (no stages) writes it as it is"));
-        if (c.args[0] != "scenes" && c.args[0] != "process" && c.args[0] != "bench") CHECK(FilesUnder(c.args[4]).empty());  // no pass, no part file
+    for (const Source& s : sources) {
+        INFO(s.name);
+        const std::string p = s.clip.string();
+        auto out = [&](const char* what) { return (dir / (s.name + "_" + what)).string(); };
+        const std::vector<Case> cases = {
+            {{"process", "-i", p, "-o", out("r.mkv"), "--warp", "--codec", "ffv1", "--stages", "upscale", "--param", "upscale.backend=bicubic"}, "process: "},
+            {{"upscale", "-i", p, "-o", out("up"), "--warp", "--backend", "bicubic"}, "upscale: "},
+            {{"depth", "-i", p, "-o", out("d"), "--warp"}, "depth: "},
+            {{"flow", "-i", p, "-o", out("f"), "--warp"}, "flow: "},
+            {{"fg", "-i", p, "-o", out("fg"), "--warp"}, "fg: "},
+            {{"nr", "-i", p, "-o", out("nr"), "--warp"}, "nr: "},
+            // from a colour pass (--start past the warm-up): the frames would be processed in that colour all the same
+            {{"nr", "-i", p, "-o", out("nr2"), "--warp", "--color-dir", (dir / "no_pass").string(), "--start", "1"}, "nr: "},
+            {{"scenes", "-i", p, "-o", (dir / "sc").string()}, "scenes: "},
+            // SDR from HDR is processing: refused for both (export's own grid: U23)
+            {{"export", "-i", p, "-o", out("ex_sdr"), "--range", "0-1", "--dynamic-range", "sdr"}, "export: "},
+            // through Prepare (no CLI check of its own): refused before the hash too
+            {{"bench", "-i", p, "--warp", "--frames", "2", "--codec", "ffv1", "--stages", "upscale", "--param", "upscale.backend=bicubic"}, "process: "},
+        };
+        for (const Case& c : cases) {
+            std::vector<std::string> verbose = c.args;
+            verbose.insert(verbose.begin(), "-v");  // the debug log says each hash: none before the refusal
+            const auto run = RunAll(verbose, dir / (s.name + "_" + c.args[0] + std::to_string(&c - cases.data()) + ".log"));
+            INFO(run.out);
+            CHECK_THAT(run.out, !ContainsSubstring("hashing"));
+            CHECK(run.code != 0);
+            if (c.args[0] == "export" && s.name == "p3")  // its codes are read; their SDR reading is not there yet
+                CHECK_THAT(run.out, ContainsSubstring(c.where + p + ": the SDR reading of HDR PQ under primaries smpte432 comes with HDR results"));
+            else {
+                CHECK_THAT(run.out, ContainsSubstring(c.where + p + ": " + s.why));
+                CHECK_THAT(run.out, ContainsSubstring("passthrough (no stages) writes it as it is"));
+            }
+            if (c.args[0] != "scenes" && c.args[0] != "process" && c.args[0] != "bench") CHECK(FilesUnder(c.args[4]).empty());  // no pass, no part file
+        }
+        CHECK_FALSE(std::filesystem::exists(out("r.mkv")));
+        CHECK(FilesUnder(dir / "sc") == scenesBefore);
+        // scenes --threshold 0 reads no frame (the pass says «off»): not refused
+        const auto off = RunAll({"scenes", "-i", p, "-o", out("sc0"), "--threshold", "0"}, dir / (s.name + "_scenes_off.log"));
+        {
+            INFO(off.out);
+            CHECK(off.code == 0);
+            CHECK_THAT(off.out, !ContainsSubstring(s.why));
+        }
+        // a project of an SDR video run with -i on this one: refused before -i is hashed («is not the source of the project» is said after it)
+        const auto project = dir / (s.name + ".dlssvid.json");
+        Project::Create(sdrClip, dir / (s.name + "_passes")).Save(project);
+        const auto withInput = RunAll({"process", "--project", project.string(), "-i", p, "--warp", "--codec", "ffv1", "--stages", "upscale", "--param",
+                                       "upscale.backend=bicubic", "-o", out("pr.mkv")},
+                                      dir / (s.name + "_project.log"));
+        INFO(withInput.out);
+        CHECK(withInput.code != 0);
+        CHECK_THAT(withInput.out, ContainsSubstring(s.why));
+        CHECK_THAT(withInput.out, !ContainsSubstring("is not the source of the project"));
+        CHECK_FALSE(std::filesystem::exists(out("pr.mkv")));
     }
-    CHECK_FALSE(std::filesystem::exists(dir / "r.mkv"));
-    CHECK(FilesUnder(dir / "sc") == scenesBefore);
-    // scenes --threshold 0 reads no frame (the pass says «off»): not refused
-    const auto off = RunAll({"scenes", "-i", p, "-o", (dir / "sc0").string(), "--threshold", "0"}, dir / "scenes_off.log");
+    // export of ICtCp: neither SDR nor its codes (nothing reads them); of P3 by default: its codes under their primaries
+    const std::string ictcp = sources[0].clip.string(), p3 = sources[1].clip.string();
+    const auto codes = RunAll({"-v", "export", "-i", ictcp, "-o", (dir / "ictcp_ex").string(), "--range", "0-1"}, dir / "ictcp_export.log");
     {
-        INFO(off.out);
-        CHECK(off.code == 0);
-        CHECK_THAT(off.out, !ContainsSubstring("processing of HDR"));
+        INFO(codes.out);
+        CHECK(codes.code != 0);
+        CHECK_THAT(codes.out, !ContainsSubstring("hashing"));
+        CHECK_THAT(codes.out, ContainsSubstring("export: " + ictcp + ": matrix ictcp (HDR PQ ("));
+        CHECK(FilesUnder(dir / "ictcp_ex").empty());
     }
-    // a project of an SDR video run with -i on the PQ one: refused before -i is hashed («is not the source of the project» is said after it)
-    const auto project = dir / "p.dlssvid.json";
-    Project::Create(sdrClip, dir / "passes").Save(project);
-    const auto withInput = RunAll({"process", "--project", project.string(), "-i", p, "--warp", "--codec", "ffv1", "--stages", "upscale", "--param",
-                                   "upscale.backend=bicubic", "-o", (dir / "pr.mkv").string()},
-                                  dir / "project.log");
-    INFO(withInput.out);
-    CHECK(withInput.code != 0);
-    CHECK_THAT(withInput.out, ContainsSubstring("processing of HDR PQ"));
-    CHECK_THAT(withInput.out, !ContainsSubstring("is not the source of the project"));
-    CHECK_FALSE(std::filesystem::exists(dir / "pr.mkv"));
+    const auto p3Codes = RunAll({"export", "-i", p3, "-o", (dir / "p3_ex").string(), "--range", "0-1"}, dir / "p3_export.log");
+    INFO(p3Codes.out);
+    REQUIRE(p3Codes.code == 0);
+    const Manifest m = Manifest::Load(dir / "p3_ex");
+    CHECK(m.colorspace == "pq");
+    CHECK(m.primaries == "smpte432");
+    CHECK(m.frameCount == 2);
+    CHECK(m.stageParams.dump() == R"({"dynamic_range":"auto","matrix":"bt2020","range":"limited"})");
 }
 
-TEST_CASE("process --project of a PQ source refuses before the project's source is hashed; an SDR one is hashed", "[integration][hdr][process][cli]") {
+TEST_CASE("process --project of an ICtCp source refuses before the project's source is hashed; an SDR one is hashed", "[integration][hdr][process][cli]") {
     const auto dir = Dir("project_hash");
-    const auto pq = PqFfv1(dir, "pq.mkv");
-    Project::Create(pq, dir / "passes").Save(dir / "pq.dlssvid.json");  // no hash stored, the default stages on
-    const auto refused = RunAll({"-v", "process", "--project", (dir / "pq.dlssvid.json").string(), "--warp", "--stages", "upscale", "--param",
+    const auto ictcp = PqFfv1(dir, "ictcp.mkv", {}, Tags(14, 9, 16));  // TASK-0082: PQ processes now - the matrix TC-2 still does not
+    Project::Create(ictcp, dir / "passes").Save(dir / "ictcp.dlssvid.json");  // no hash stored, the default stages on
+    const auto refused = RunAll({"-v", "process", "--project", (dir / "ictcp.dlssvid.json").string(), "--warp", "--stages", "upscale", "--param",
                                  "upscale.backend=bicubic"},
-                                dir / "pq.log");
+                                dir / "ictcp.log");
     {
         INFO(refused.out);
         CHECK(refused.code != 0);
-        CHECK_THAT(refused.out, ContainsSubstring("processing of HDR PQ"));
+        CHECK_THAT(refused.out, ContainsSubstring("matrix ictcp"));
         CHECK_THAT(refused.out, !ContainsSubstring("hashing"));
     }
     ClipSpec s = Small("ffv1", "yuv420p");
@@ -500,7 +496,9 @@ TEST_CASE("process --project of a PQ source with every stage off passes it throu
         INFO(plan.out);
         CHECK(plan.code == 0);
         CHECK_THAT(plan.out, ContainsSubstring("note: encode: the result is tagged matrix bt2020nc"));
-        CHECK_THAT(plan.out, !ContainsSubstring("processing of HDR"));
+        // TASK-0082: with every stage off nothing is processed - no note of what processing does, none of a stage's pass missing
+        CHECK_THAT(plan.out, !ContainsSubstring(": convert: "));
+        CHECK_THAT(plan.out, !ContainsSubstring("no colour pass: the source is written as it is"));
     }
     const auto run = RunAll({"process", "--project", (dir / "p.dlssvid.json").string(), "--warp", "--codec", "ffv1", "--disable-unavailable"}, dir / "run.log");
     INFO(run.out);
@@ -1050,7 +1048,10 @@ TEST_CASE("A proxy of an HLG ProRes clip carries the frame's trc 18; an SDR prox
     CHECK(Summarize(mixedProxy).colorPrimaries == 1);
 }
 
-TEST_CASE("dlssvid info of a PQ video exits 0, says HDR10 records go to the container only and that processing waits", "[integration][hdr][cli]") {
+// I20 (TASK-0082, HDR step TC-2; tc-plan §4.5, §7.2): `info` says what processing gives each class - SDR BT.709 from HDR for PQ and HLG,
+// the codes for wide gamut and log, «not yet» for another gamut, «not supported» for what no mode reads right - and reads an HDR video's
+// matrix by its tag (the codes' reading, View()); an SDR video as before. compare of a PQ video: I22 (test_hdr_sdr1.cpp).
+TEST_CASE("info says what processing gives; SDR as before", "[integration][hdr][cli]") {
     const auto dir = Dir("info");
     ClipHdr hdr;
     hdr.light = Cll{1000, 400};
@@ -1058,14 +1059,28 @@ TEST_CASE("dlssvid info of a PQ video exits 0, says HDR10 records go to the cont
     const auto info = RunAll({"info", pq.string()}, dir / "info.log");
     INFO(info.out);
     CHECK(info.code == 0);
-    CHECK_THAT(info.out, ContainsSubstring("processing:  not yet - processing of HDR PQ"));
-    const auto compare = RunAll({"compare", "--ref", pq.string(), "--test", pq.string(), "--frames", "2"}, dir / "compare.log");
-    {
-        INFO(compare.out);
-        CHECK(compare.code == 0);
-        CHECK_THAT(compare.out, !ContainsSubstring("processing of HDR"));
-    }
+    CHECK_THAT(info.out, ContainsSubstring("processing:  SDR BT.709 from HDR PQ (BT.2390 EETF, peak 1000 nits, white 203 nits; tagged bt709, range kept) - "
+                                           "passthrough (no stages) keeps the HDR"));
+    CHECK_THAT(info.out, ContainsSubstring("video:       ffv1 64x48 yuv420p10le (bt2020, limited range)"));  // by its tag, not BT.601 by the height
+    CHECK_THAT(info.out, !ContainsSubstring("not yet"));
     CHECK_THAT(info.out, ContainsSubstring("hdr note:    the HDR10 records go to the container only"));
+    const auto hlg = RunAll({"info", HlgProRes(dir, "hlg.mov").string()}, dir / "hlg.log");
+    INFO(hlg.out);
+    CHECK_THAT(hlg.out, ContainsSubstring("processing:  SDR BT.709 from HDR HLG (BT.2390 EETF, peak 1000 nits"));
+    CHECK_THAT(hlg.out, ContainsSubstring("(bt2020, limited range)"));
+    const auto p3 = RunAll({"info", PqFfv1(dir, "p3.mkv", {}, Tags(9, 12, 16)).string()}, dir / "p3.log");
+    INFO(p3.out);
+    CHECK(p3.code == 0);
+    CHECK_THAT(p3.out, ContainsSubstring("processing:  not yet - HDR PQ under primaries smpte432 ("));
+    CHECK_THAT(p3.out, ContainsSubstring("the SDR reading converts BT.2020 and BT.709 only"));
+    const auto log = RunAll({"info", PqFfv1(dir, "log.mkv", {}, Tags(9, 9, 9)).string()}, dir / "log.log");
+    INFO(log.out);
+    CHECK_THAT(log.out, ContainsSubstring("processing:  the codes as they are, under the source's tags (no conversion)"));
+    const auto sdr = RunAll({"info", WriteClip(dir / "sdr.mkv", Small("ffv1", "yuv420p")).string()}, dir / "sdr.log");
+    INFO(sdr.out);
+    CHECK(sdr.code == 0);
+    CHECK_THAT(sdr.out, ContainsSubstring("video:       ffv1 64x48 yuv420p (bt601, limited range)"));  // as before: by the height
+    CHECK_THAT(sdr.out, !ContainsSubstring("processing:"));
     ClipSpec dv = Small();
     DoviConf p5;
     p5.profile = 5;
@@ -1080,14 +1095,14 @@ TEST_CASE("dlssvid info of a PQ video exits 0, says HDR10 records go to the cont
     CHECK_THAT(rgb.out, ContainsSubstring("processing:  not supported - the RGB matrix on a Y'CbCr stream"));
     CHECK_THAT(rgb.out, !ContainsSubstring("hdr note:"));
     const auto bare = RunAll({"info", PqFfv1(dir, "bare.mkv").string()}, dir / "bare.log");
-    CHECK_THAT(bare.out, ContainsSubstring("processing:  not yet"));
+    CHECK_THAT(bare.out, ContainsSubstring("processing:  SDR BT.709 from HDR PQ"));
     CHECK_THAT(bare.out, !ContainsSubstring("hdr note:"));
     ClipHdr stale;
     stale.mastering = Mastering1000();
     stale.light = Cll{1000, 400};
     const auto wide = RunAll({"info", PqFfv1(dir, "wide.mkv", stale, Tags(9, 9, 14)).string()}, dir / "wide.log");
     INFO(wide.out);
-    CHECK_THAT(wide.out, ContainsSubstring("processing:  not yet"));
+    CHECK_THAT(wide.out, ContainsSubstring("processing:  the codes as they are, under the source's tags (no conversion)"));
     CHECK_THAT(wide.out, !ContainsSubstring("hdr note:"));
 }
 
@@ -1169,7 +1184,9 @@ TEST_CASE("Dolby Vision 8.2 FFV1 MKV processed with bicubic notes the removed ma
     CHECK(plainResult.warnings.empty());
 }
 
-TEST_CASE("ProRes MOV with PQ colr and SDR frame headers is stopped for processing and passes through with the frames' tags", "[integration][hdr][process]") {
+// I24 (TASK-0082, HDR step TC-2; tc-plan §7.2): mixed signalling - SDR frame headers under a PQ colr - is not read as HDR nor as SDR: its
+// processing, export (SDR or codes) and info say the layers disagree (LayersDiffer, the user's decision 2026-11-27); passthrough as before.
+TEST_CASE("Mixed signalling stays stopped as layers differ; passthrough as before", "[integration][hdr][process]") {
     const auto dir = Dir("mixed");
     ClipSpec s = Small("prores_ks", "yuv422p10le");
     s.color = Tags(9, 9, 16);
@@ -1191,9 +1208,22 @@ TEST_CASE("ProRes MOV with PQ colr and SDR frame headers is stopped for processi
         PlanProcess(o);
         FAIL("not stopped");
     } catch (const ColourUnsupported& e) {
-        CHECK(e.kind == ColourStop::NotYet);
+        CHECK(e.kind == ColourStop::LayersDiffer);
         CHECK_THAT(std::string(e.what()), ContainsSubstring("the source's layers disagree"));
     }
+    for (const char* mode : {"auto", "hdr", "sdr"}) {  // neither its codes nor SDR: refused before the hash
+        INFO(mode);
+        const auto ex = RunAll({"-v", "export", "-i", in.string(), "-o", (dir / (std::string("ex_") + mode)).string(), "--dynamic-range", mode},
+                               dir / (std::string("export_") + mode + ".log"));
+        INFO(ex.out);
+        CHECK(ex.code != 0);
+        CHECK_THAT(ex.out, ContainsSubstring("export: " + in.string() + ": the source's layers disagree"));
+        CHECK_THAT(ex.out, !ContainsSubstring("hashing"));
+        CHECK(FilesUnder(dir / (std::string("ex_") + mode)).empty());
+    }
+    const auto info = RunAll({"info", in.string()}, dir / "info.log");
+    INFO(info.out);
+    CHECK_THAT(info.out, ContainsSubstring("processing:  not supported - the source's layers disagree"));
     const ProcessResult r = RunProcess(Passthrough(in, dir / "pt.mov", "prores_ks"));
     CHECK(Has(r.warnings, "the first frame says"));
     CHECK(Summarize(dir / "pt.mov").colorTrc == 1);  // the frames' tags

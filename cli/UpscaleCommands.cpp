@@ -100,20 +100,27 @@ int CmdUpscale(const UpscaleCommands::UpscaleArgs& a) {
     return 0;
 }
 
-// A video file or a pass folder, read frame by frame as display-referred RGB.
+// A video file or a pass folder, read frame by frame as display-referred RGB - TASK-0082: in its domain (D9): a video's codes as they
+// are (an HDR one's PQ / HLG codes, not SDR from HDR), a folder's samples as they were written.
 class FrameSource {
 public:
     explicit FrameSource(const std::filesystem::path& path) {
         if (std::filesystem::is_directory(path)) {
             reader_.emplace(PassReader::Open(path));
-            first_ = reader_->Man().firstFrame;
-            count_ = reader_->Man().frameCount;
-            width_ = reader_->Man().width;
-            height_ = reader_->Man().height;
+            const Manifest& m = reader_->Man();
+            first_ = m.firstFrame;
+            count_ = m.frameCount;
+            width_ = m.width;
+            height_ = m.height;
+            domain_ = {m.colorspace.empty() ? std::string("srgb") : m.colorspace, m.primaries};
+            legacy_ = m.primaries.empty() && m.colorspace != "pq" && m.colorspace != "hlg" && m.colorspace != "log";  // as PassColourMismatch
         } else {
             decoder_ = std::make_unique<VideoDecoder>(path);
             decoder_->RequireDecodable();  // TASK-0076: AV1 without NVDEC AV1 refused now, not after the preparation
-            color_ = ResolveColor(decoder_->Info()).MeasureDecode();
+            const ColorPlan plan = ResolveColor(decoder_->Info());
+            color_ = plan.MeasureDecode();
+            domain_ = plan.CodesPass();
+            legacy_ = plan.legacy || plan.codes != ColourStop::None;  // codes nothing reads (ICtCp ...): measured as before
             count_ = decoder_->Info().frameCount;
             width_ = decoder_->Info().width;
             height_ = decoder_->Info().height;
@@ -121,6 +128,9 @@ public:
     }
     bool IsVideo() const { return decoder_ != nullptr; }
     const ColorInfo& Color() const { return color_; }
+    // TASK-0082: what the frames hold - {pq | hlg | srgb | log, primaries}; an SDR source's and an SDR pass's {srgb, ""}
+    const PassColour& Domain() const { return domain_; }
+    bool Legacy() const { return legacy_; }  // an SDR source / pass of the legacy reading: compared as before TC-2
     uint32_t Width() const { return width_; }
     uint32_t Height() const { return height_; }
     int64_t Count() const { return count_; }
@@ -145,6 +155,8 @@ private:
     std::optional<PassReader> reader_;
     std::unique_ptr<VideoDecoder> decoder_;
     ColorInfo color_;
+    PassColour domain_;
+    bool legacy_ = true;
     int64_t first_ = 0, count_ = 0, decoded_ = 0;
     uint32_t width_ = 0, height_ = 0;
 };
@@ -223,14 +235,31 @@ nlohmann::json FrameBands(const PassImage& ref, const PassImage& test, const Pas
     return out;
 }
 
+// TASK-0082 (HDR step TC-2): whether two sources hold one domain (tc-plan §4.5) - one colorspace, the primaries alike or BT.709 against
+// unsaid (an SDR source says none).
+bool SameDomain(const PassColour& a, const PassColour& b) {
+    if (a.colorspace != b.colorspace) return false;
+    return a.primaries == b.primaries || (a.primaries.empty() && b.primaries == "bt709") || (b.primaries.empty() && a.primaries == "bt709");
+}
+
+std::string DomainText(const PassColour& d) { return d.primaries.empty() ? d.colorspace : d.colorspace + " / " + d.primaries; }
+
+bool HdrCodes(const PassColour& d) { return d.colorspace == "pq" || d.colorspace == "hlg"; }
+
 int CmdCompare(const UpscaleCommands::CompareArgs& a) {
     FrameSource ref(a.ref), test(a.test);
     if (ref.Width() != test.Width() || ref.Height() != test.Height())
         Throw("compare: sizes differ (" + std::to_string(ref.Width()) + "x" + std::to_string(ref.Height()) + " vs " + std::to_string(test.Width()) + "x" +
               std::to_string(test.Height()) + ") — compare at one resolution (upscale the reference or downscale the test)");
-    if (ref.IsVideo() && test.IsVideo() && (ref.Color().matrix != test.Color().matrix || ref.Color().range != test.Color().range))
+    // two SDR sources: the warning and the JSON of before (TC-1 guard I30); else the domains (TASK-0082)
+    const bool asBefore = ref.Legacy() && test.Legacy();
+    if (asBefore && ref.IsVideo() && test.IsVideo() && (ref.Color().matrix != test.Color().matrix || ref.Color().range != test.Color().range))
         Log()->warn("compare: the videos decode with different colour matrices/ranges ({} {} vs {} {}) — tag both with the same colorspace, otherwise PSNR measures the mismatch",
                     ToString(ref.Color().matrix), ToString(ref.Color().range), ToString(test.Color().matrix), ToString(test.Color().range));
+    if (!asBefore && !SameDomain(ref.Domain(), test.Domain()))
+        Log()->warn("compare: --ref holds {} and --test {} — PSNR measures the difference of the domains, not of the pictures: compare one domain "
+                    "(an HDR video against its exported codes, SDR against SDR)",
+                    DomainText(ref.Domain()), DomainText(test.Domain()));
     const std::vector<uint32_t> divs = a.bands.empty() ? std::vector<uint32_t>{} : ParseBands(a.bands);
     std::optional<PassReader> input;
     if (!a.editFrom.empty()) {
@@ -325,6 +354,10 @@ int CmdCompare(const UpscaleCommands::CompareArgs& a) {
     }
     std::printf("frames:      %lld\nPSNR Y:      %.3f dB (min %.3f)\nPSNR RGB:    %.3f dB\nSSIM Y:      %.4f (min %.4f)\nMAE RGB:     %.5f (Y %.5f)\n",
                 static_cast<long long>(n), psnrY / n, minPsnr, psnrRgb / n, ssim / n, minSsim, mae / n, maeY / n);
+    if (!asBefore && (HdrCodes(ref.Domain()) || HdrCodes(test.Domain())))  // TASK-0082: LumaOf's weights on PQ / HLG codes
+        std::printf("luma:        Y weighs the %s codes by BT.709 (0.2126, 0.7152, 0.0722): PSNR Y, SSIM Y, the bands and warp measure the codes, "
+                    "not the light\n",
+                    (HdrCodes(ref.Domain()) ? ref.Domain() : test.Domain()).colorspace.c_str());
     if (warpMv) std::printf("warp PSNR Y: %.3f dB (min %.3f, samples read at least %.1f%%)\n", warpPsnr / n, minWarpPsnr, minWarpValid * 100.0);
     if (summary.contains("bands"))
         for (const auto& b : summary["bands"]) {
@@ -333,8 +366,13 @@ int CmdCompare(const UpscaleCommands::CompareArgs& a) {
             std::printf("\n");
         }
     if (!a.json.empty()) {
+        nlohmann::json report{{"reference", a.ref}, {"test", a.test}, {"summary", summary}, {"frames", frames}};
+        if (!asBefore)  // TASK-0082: what each side holds - not for two SDR sources (their JSON as before)
+            report["domain"] = {{"reference", {{"colorspace", ref.Domain().colorspace}, {"primaries", ref.Domain().primaries}}},
+                                {"test", {{"colorspace", test.Domain().colorspace}, {"primaries", test.Domain().primaries}}},
+                                {"same", SameDomain(ref.Domain(), test.Domain())}};
         std::ofstream out(a.json);
-        out << nlohmann::json{{"reference", a.ref}, {"test", a.test}, {"summary", summary}, {"frames", frames}}.dump(2) << "\n";
+        out << report.dump(2) << "\n";
     }
     return 0;
 }

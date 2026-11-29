@@ -19,12 +19,14 @@ struct AVCodecParameters;
 namespace dlssvid {
 
 // Colour tags written into the output stream (FFmpeg's AVCOL_* values; 0 / 2 = unspecified): the matrix and range the
-// RGB -> YUV conversion used, the primaries and transfer of the source passed through.
+// RGB -> YUV conversion used; the primaries and transfer on the SDR path the source's passed through, off it the plan's (ColorPlan's
+// EncodeTags / PassthroughTags, TC-2: SDR BT.709 from HDR 1/1/1, wide gamut and log - and a passthrough - their WrittenTags).
 struct ColorTags {
     int range = 0;      // AVColorRange: 1 limited, 2 full
     int matrix = 2;     // AVColorSpace: 1 BT.709, 5 / 6 BT.601, 9 BT.2020 NCL
     int primaries = 2;  // AVColorPrimaries
     int transfer = 2;   // AVColorTransferCharacteristic
+    bool operator==(const ColorTags&) const = default;
 };
 
 // FFmpeg muxer + video encoder (NVENC by default) with audio stream copy. The container is chosen from the output

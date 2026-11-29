@@ -1,14 +1,18 @@
 // Pass versions (stage 9, MR A) on synthetic pass folders: ids, retiring the current version to <pass>.v/, listing,
-// switching versions (prefixes, errors, partial folders), gc that keeps the newest N and the referenced ones.
+// switching versions (prefixes, errors, partial folders), gc that keeps the newest N and the referenced ones; what a stopped run
+// leaves of a pass folder (PassDebris).
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <optional>
+#include <utility>
 #include <nlohmann/json.hpp>
 
 #include "passes/Manifest.h"
+#include "pipeline/PassDebris.h"
 #include "pipeline/PassVersions.h"
 
 using namespace dlssvid;
@@ -224,4 +228,55 @@ TEST_CASE("Versions made in the same second are ordered by the manifest write ti
     REQUIRE(gc.removed.size() == 1);
     CHECK(gc.removed[0].fingerprint == older);  // before: the newer one went
     CHECK(Ids(ListPassVersions(root, "color_sr")) == std::vector<std::string>{"current", "20261012-100000_00000000"});
+}
+
+// TASK-0082 (review r2 of TC-2): the debris of a run that stopped (pipeline/PassDebris). A stage stopped by a frame of another colour class
+// removes what its run changed only (ChangedByRun) - a folder it made, a manifest it wrote, frames written after the manifest that was
+// there; a pass it did not touch stays, signed or not. fg's rule of `process` (IsRunDebris) takes an unsigned pass in place for its
+// run's as well.
+TEST_CASE("PassDebris: a class change counts what its run changed only, fg's rule an unsigned pass in place too", "[unit][versions][debris]") {
+    const auto root = Root("debris");
+    const auto old = std::filesystem::file_time_type::clock::now() - std::chrono::minutes(60);
+    // nothing there before: the folder the run made is its own
+    const PassFolderBefore none = PassFolderBeforeOf(root / "color_sr");
+    CHECK_FALSE(none.existed);
+    CHECK_FALSE(ChangedByRun(none));
+    MakePass(root, "color_sr", "", "2026-11-29T10:00:00Z", 2);
+    CHECK(ChangedByRun(none));
+    // a folder without a manifest: changed once a manifest is written into it (PassWriter's Finish)
+    std::filesystem::create_directories(root / "color_nr");
+    std::ofstream(root / "color_nr" / "stray.raw", std::ios::binary) << "x";
+    const PassFolderBefore bare = PassFolderBeforeOf(root / "color_nr");
+    CHECK(bare.existed);
+    CHECK_FALSE(bare.manifest);
+    CHECK_FALSE(ChangedByRun(bare));
+    MakePass(root, "color_nr", "", "2026-11-29T10:00:00Z", 2);
+    CHECK(ChangedByRun(bare));
+    // a pass there before: an unsigned one the run did not touch stays for a class change and is fg's debris, a signed one is neither;
+    // frames written after its manifest or the manifest rewritten make it this run's for both rules
+    for (const auto& [fp, fgDebris] : {std::pair{std::string(), true}, std::pair{std::string("sha256:abc"), false}}) {
+        INFO("fingerprint '" << fp << "'");
+        MakePass(root, "color_fg", fp, "2026-11-29T10:00:00Z", 2);
+        const auto dir = root / "color_fg";
+        for (const auto& e : std::filesystem::directory_iterator(dir)) std::filesystem::last_write_time(e.path(), old);
+        const PassFolderBefore b = PassFolderBeforeOf(dir);
+        REQUIRE(b.existed);
+        REQUIRE(b.manifest);
+        CHECK_FALSE(ChangedByRun(b));
+        CHECK(IsRunDebris(dir, b.manifest) == fgDebris);
+        std::ofstream(dir / "late.raw", std::ios::binary) << "x";
+        CHECK(ChangedByRun(b));
+        CHECK(IsRunDebris(dir, b.manifest));
+        std::filesystem::remove(dir / "late.raw");
+        std::filesystem::last_write_time(dir / Manifest::kFileName, old - std::chrono::minutes(1));  // another time: no file newer tells it
+        CHECK(ChangedByRun(b));
+        CHECK(IsRunDebris(dir, b.manifest));
+        std::filesystem::remove_all(dir);  // gone: nothing to remove
+        CHECK_FALSE(ChangedByRun(b));
+        CHECK_FALSE(IsRunDebris(dir, b.manifest));
+    }
+    const std::optional<uint64_t> bytes = RemoveRunDebris(root / "color_sr", "upscale");
+    REQUIRE(bytes);
+    CHECK(*bytes > 0);
+    CHECK_FALSE(std::filesystem::exists(root / "color_sr"));
 }

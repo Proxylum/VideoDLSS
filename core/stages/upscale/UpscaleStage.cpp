@@ -7,6 +7,7 @@
 #include "convert/ColorPlan.h"
 #include "gpu/GpuFrameCache.h"
 #include "pipeline/Pipeline.h"
+#include "stages/StageColour.h"
 #include "stages/upscale/Jitter.h"
 #include "util/Error.h"
 #include "util/Half.h"
@@ -158,9 +159,11 @@ void UpscaleStage::Setup(uint32_t w, uint32_t h) {
     if (!options_.outputDir.empty()) {
         Manifest m = Manifest::ForPass(PassKind::ColorSr, t.width, t.height, options_.format);
         m.fps = options_.fps;
-        m.colorspace = "srgb";
+        m.colorspace = options_.passColour.colorspace;  // TC-2: the plan's colour - srgb (log of a log source); primaries off the SDR path only
+        m.primaries = options_.passColour.primaries;
         m.sourceFile = options_.sourceFile;
         m.sourceHash = options_.sourceHash;
+        m.sourceFormat = options_.sourceFormat;  // the label with the colour token; empty - not written
         m.stageParams = upscaler_->Describe();
         m.stageParams["input"] = {w, h};
         m.stageParams["scale"] = t.scale;
@@ -178,6 +181,7 @@ void UpscaleStage::Setup(uint32_t w, uint32_t h) {
         eo.codec = options_.videoCodec;
         eo.frameRate = options_.fps.num > 0 ? options_.fps : Rational{30, 1};
         eo.sar = options_.sar;  // the grid, shown in its proportions (TASK-0073)
+        eo.color = options_.videoTags;  // TC-2: the result's tags (SDR from HDR bt709, wide gamut / log the source's); an SDR source's preview untagged
         encoder_ = std::make_unique<VideoEncoder>(options_.videoOut, FrameDesc{t.width, t.height, PixelFormat::Yuv420p}, eo);
         encoder_->Open();
     }
@@ -340,7 +344,7 @@ void UpscaleStage::Emit(int64_t index, double ms) {
         if (GpuFrameCache::Slot* slot = cache_->Find(index)) cache_->UploadPass(*slot, "color_sr", rgb);
     if (encoder_) {
         CpuFrame yuv;
-        RgbToYuv420p(rgb, options_.color, yuv);
+        RgbToYuv420p(rgb, options_.videoColor.value_or(options_.color), yuv);  // TC-2: the result's matrix, not the decode's
         yuv.index = index;
         yuv.pts = index;
         encoder_->WriteFrame(yuv);
@@ -388,9 +392,12 @@ void UpscaleStage::Shutdown() {
     initialized_ = false;
 }
 
-UpscaleRunResult RunUpscale(VideoDecoder& decoder, D3D12Device& device, UpscaleStageOptions options, int64_t maxFrames, const std::function<void(int64_t)>& progress, const nlohmann::json& params) {
+namespace {
+UpscaleRunResult RunUpscaleWriting(VideoDecoder& decoder, D3D12Device& device, UpscaleStageOptions options, int64_t maxFrames, const std::function<void(int64_t)>& progress,
+                                   const nlohmann::json& params) {
     const auto& info = decoder.Info();
-    options.color = ResolveColor(info).Colour();
+    const ColorPlan plan = ResolveColor(info);
+    ApplyStageColour(options, plan, info, "upscale");  // TC-2: process, the standalone command and the GUI's stage run alike
     options.fps = info.frameRate;
     options.sar = info.sar;  // TASK-0073: process and the standalone command alike
     options.uploadToGpu = false;  // single-stage run: nothing reads the slot
@@ -406,6 +413,7 @@ UpscaleRunResult RunUpscale(VideoDecoder& decoder, D3D12Device& device, UpscaleS
     int64_t n = 0;
     while (maxFrames < 0 || n < maxFrames) {
         if (!decoder.NextFrame(frame)) break;
+        RequireOneColourClass(decoder, plan, "upscale");  // TC-2: a frame of another class is not read with this plan's colour
         pipeline.Cache().Acquire(frame.index, frame.desc);
         pipeline.ProcessFrame(frame);
         ++n;
@@ -418,6 +426,13 @@ UpscaleRunResult RunUpscale(VideoDecoder& decoder, D3D12Device& device, UpscaleS
     r.upscaler = raw->Upscaler() ? raw->Upscaler()->Describe() : nlohmann::json::object();
     pipeline.Shutdown();
     return r;
+}
+}  // namespace
+
+UpscaleRunResult RunUpscale(VideoDecoder& decoder, D3D12Device& device, UpscaleStageOptions options, int64_t maxFrames, const std::function<void(int64_t)>& progress, const nlohmann::json& params) {
+    std::vector<std::filesystem::path> dirs;  // the folder the run writes (UpscaleStage::OutDir)
+    if (!options.outputDir.empty()) dirs.push_back(options.outputDir / "color_sr");
+    return WithoutClassChangeDebris("upscale", dirs, [&] { return RunUpscaleWriting(decoder, device, std::move(options), maxFrames, progress, params); });
 }
 
 }  // namespace dlssvid

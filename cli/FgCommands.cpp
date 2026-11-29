@@ -126,7 +126,14 @@ int CmdFgAsStage(const FgCommands::FgArgs& a) {
     if (!params.is_object()) Throw("fg --as-stage: --params-json must be a JSON object");
     VideoDecoder decoder(a.input);
     decoder.RequireDecodable();  // TASK-0076: AV1 without NVDEC AV1 refused now, not after the preparation
-    RequireColour(ResolveColor(decoder.Info()), ColourUse::Process, "fg: " + a.input);  // TASK-0079: before the preparation
+    const ColorPlan plan = ResolveColor(decoder.Info());
+    RequireColour(plan, ColourUse::Process, "fg: " + a.input);  // TASK-0079: before the preparation
+    // TASK-0082 (D24): the runner stamps color_fg with its label, the frames' colour is this process's own first look - a colour token
+    // this reading does not give would label another colour (a label not given is an SDR source's: no token)
+    if (const std::string planned = ColourOfSourceFormat(a.sourceFormat); planned != plan.ColourToken()) {
+        auto said = [](const std::string& token) { return token.empty() ? std::string("no colour token") : token; };
+        Throw("fg: the source's colour reads otherwise here (" + said(plan.ColourToken()) + ") than in the plan (" + said(planned) + "): run again");
+    }
     FgStageOptions o;
     o.outputDir = a.output;
     o.colorDir = a.colorDir;
@@ -258,6 +265,9 @@ void FgCommands::Register(CLI::App& app) {
                     "its cuts - the last frame of a shot is held");
     fg_->add_flag("--no-scenes,--no_scenes", fa_.noScenes, "no scene-cut list: interpolation across cuts too");
     fg_->add_option("--scene-cuts-id,--scene_cuts_id", fa_.sceneCutsId, "the id of the scene list the runner planned with (--as-stage)")->group("");
+    fg_->add_option("--source-format,--source_format", fa_.sourceFormat,
+                    "the source format label the runner stamps color_fg with (--as-stage): its colour token must be this process's reading")
+        ->group("");
     fg_->add_option("--backend", fa_.backend, "dlssg (DLSS Frame Generation, RTX 40+) | rife (TensorRT baseline) | blend (naive)")->default_val("dlssg");
     fg_->add_option("--multiplier", fa_.multiplier, "output frames per input frame: 2 | 3 | 4 (dlssg > 2 needs Multi Frame Generation)")->default_val(2);
     fg_->add_option("--model", fa_.model, "rife: registry model rife49 | rife48 | rife47")->default_val("rife49");

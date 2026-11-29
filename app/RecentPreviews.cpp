@@ -58,7 +58,9 @@ QImage FirstFrame(const QString& file, bool* transient = nullptr) {
     PixelAspect sar;
     try {
         VideoDecoder::Options options;
-        options.colorProbe = false;  // TASK-0078: the thumbnail reads as the legacy path does (an HDR one: TE)
+        // TASK-0078: no look at the first frame - View() of the tags alone: an HDR source's codes as they are (TE), a mixed-signalling one
+        // by its codec parameters, not by its first frame as info and the viewport read it (TC-3)
+        options.colorProbe = false;
         VideoDecoder dec(FsPath(file), options);  // CPU decode: one frame, any GPU stays free for the pipeline (AV1: NVDEC, the only decoder - TASK-0076)
         sar = dec.Info().sar;
         const ColorInfo color = ResolveColor(dec.Info()).View();

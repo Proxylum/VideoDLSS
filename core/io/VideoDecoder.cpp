@@ -726,7 +726,8 @@ VideoDecoder::VideoDecoder(const std::filesystem::path& path, const Options& opt
     info_.colorRange = static_cast<int>(vs->codecpar->color_range);
     info_.colorPrimaries = static_cast<int>(vs->codecpar->color_primaries);
     info_.colorTrc = static_cast<int>(vs->codecpar->color_trc);
-    ReadColour(options.colorProbe, static_cast<size_t>(videoStream_) < containerTags.size() ? containerTags[static_cast<size_t>(videoStream_)] : RawTags{});
+    ReadColour(options.colorProbe, options.colorFromCache,
+               static_cast<size_t>(videoStream_) < containerTags.size() ? containerTags[static_cast<size_t>(videoStream_)] : RawTags{});
     info_.hasAudio = audioStream_ >= 0;
     if (info_.hasAudio) {
         const AVCodecDescriptor* d = avcodec_descriptor_get(fmt_->streams[audioStream_]->codecpar->codec_id);
@@ -760,7 +761,7 @@ VideoDecoder::~VideoDecoder() {
     avformat_close_input(&fmt_);
 }
 
-void VideoDecoder::ReadColour(bool look, const RawTags& container) {
+void VideoDecoder::ReadColour(bool look, bool cached, const RawTags& container) {
     // TASK-0078 (HDR TB-1): what the source's colour is, from every layer - nothing the decoder does depends on it
     const AVCodecParameters* par = fmt_->streams[videoStream_]->codecpar;
     ColourLayers in;
@@ -773,18 +774,23 @@ void VideoDecoder::ReadColour(bool look, const RawTags& container) {
     ReadFrameSideData(codec_->decoded_side_data, codec_->nb_decoded_side_data, in.codecRecords);
     const std::string_view codec = decoder_->name;
     const RawTags hint = LookHint(in, codec);
-    const FirstLook how = look ? NeedsFirstLook(codec, fmt_->iformat->name, info_.bitDepth, hint) : FirstLook::None;
-    if (how != FirstLook::None && !(how == FirstLook::Decode && hwOnly_)) in.first = FirstLookCached(url_, how);
+    const FirstLook how = look || cached ? NeedsFirstLook(codec, fmt_->iformat->name, info_.bitDepth, hint) : FirstLook::None;
+    if (how != FirstLook::None && !(how == FirstLook::Decode && hwOnly_)) {
+        if (look) in.first = FirstLookCached(url_, how);
+        else if (auto first = FirstLookIfCached(url_, how)) in.first = std::move(*first);  // a reader of frames: a probe's look, never its own
+    }
     info_.color = SourceColorOf(in, LayoutKindOf(info_.pixelFormat), codec);
     watchColour_ = look;
     info_.color.bitDepth = info_.pixelFormat == "unknown" ? 0 : info_.bitDepth;
     const SourceColor& c = info_.color;
-    // said once per real open of a reader that looked (a probe, or a reader of frames only - the viewport, a thumbnail: tags alone, the
-    // first frame unread - at debug level: its class may be another than the one info and the card say)
+    // said once per real open of a reader that looked (a probe, or a reader of frames only - the viewport, a thumbnail: tags alone or a
+    // probe's cached look, the first frame unread - at debug level: its class may be another than the one info and the card say)
     if (!c.legacyPath || c.doviConf || c.doviRpu || !c.hdr.Empty() || !c.probeError.empty())
         Log()->log(probe_ || !look ? spdlog::level::debug : spdlog::level::info, "{}: colour {} ({}){}", url_,
                    c.refuseAll == ColourRefusal::None ? ToString(c.cls) : ToString(c.refuseAll), ColourWords(c.effective),
-                   !look ? std::string(", tags only") : c.looked != FirstLook::None ? ", " + std::string(ToString(c.looked)) + " read" : std::string());
+                   !look ? std::string(c.looked != FirstLook::None ? ", the first look cached" : ", tags only")
+                   : c.looked != FirstLook::None ? ", " + std::string(ToString(c.looked)) + " read"
+                                                 : std::string());
 }
 
 std::string ClassChangeText(const ColorClassChange& ch) {

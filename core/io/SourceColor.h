@@ -13,9 +13,11 @@ struct AVPacketSideData;
 
 namespace dlssvid {
 
-// TASK-0075 / TASK-0078 (HDR step TB-1): what a source's colour is - read from every layer that says it, classified, with notes. Nothing
-// here changes how a source is read or written yet: ResolveColor (convert/ColorPlan.h) still reads VideoStreamInfo's four codecpar fields
-// (ColorInfoFromStream the matrix and the range, the result's tags the primaries and the transfer); it acts on the class from TB-2 on.
+// TASK-0075 / TASK-0078 (HDR step TB-1): what a source's colour is - read from every layer that says it, classified, with notes. Every
+// role of ColorPlan (convert/ColorPlan.h) takes it: on the legacy path (an SDR source whose layers agree) ResolveColor reads as before by
+// VideoStreamInfo's four codecpar fields (ColorInfoFromStream the matrix and the range, ResultColorTags the primaries and the transfer);
+// off it the plan takes the effective tags - the matrix by its tag, the primaries (2 read as BT.2020), the range -, the class and its stops
+// (ProcessStopOf), and WrittenTags for passthrough (TB-2) and for processing of wide gamut and log (TC-2).
 
 // Where a colour tag or an HDR record of a source was read.
 enum class TagFrom : uint8_t {
@@ -224,6 +226,9 @@ std::string TagValueName(std::string_view field, int value);
 // A file modified less than 2 s before its look is looked at again (as Sha256FileCached; a modification time ahead of the clock by more
 // than that counts as settled). Failures are answered (error) and cached, not thrown. At most 64 files, the least recently used dropped.
 FirstLookColor FirstLookCached(const std::filesystem::path& path, FirstLook how);
+// TASK-0082 (review r2 of TC-2): the look FirstLookCached holds for the file as it is now, without looking (nullopt: none, or not settled) -
+// a reader of frames (the viewport) reads the source's colour as the probe that looked did, without decoding again.
+std::optional<FirstLookColor> FirstLookIfCached(const std::filesystem::path& path, FirstLook how);
 int64_t FirstFrameDecodes();  // looks that decoded a frame (tests: the cache)
 int64_t FirstPacketPeeks();   // looks that read a packet
 

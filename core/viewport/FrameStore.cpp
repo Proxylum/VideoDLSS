@@ -239,11 +239,25 @@ bool SaidOnce(const std::string& what) {
 }
 }  // namespace
 
+void FrameStore::ProbeSourceLook(const std::filesystem::path& file) {
+    std::error_code ec;
+    if (file.empty() || !std::filesystem::exists(file, ec)) return;
+    try {
+        const VideoDecoder look(file, VideoDecoder::Probe());
+    } catch (const std::exception&) {  // the reader that needs it says why (the plan's probe, VideoSource)
+    }
+}
+
 std::optional<ViewportSource> FrameStore::VideoSource(const std::string& name, const std::filesystem::path& file) {
     if (file.empty() || !std::filesystem::exists(file)) return std::nullopt;
     try {
         VideoDecoder::Options options = VideoDecoder::Probe();
-        options.colorProbe = false;  // TASK-0078: the viewport reads by the legacy fields until TE; the source's colour is AppModel's probe's
+        // TASK-0078: no look of its own (frames for the viewport); TC-2 review r2: the look a probe cached is taken (ProbeSourceLook of the
+        // source and the result (r10), before the sources are set: AppModel::reloadSources (r3) and `dlssvid render` (r4); none cached: the
+        // tags alone) - the viewport reads the video as info and the card do (View(): a mixed-signalling video by its first frame, not by its
+        // codec parameters)
+        options.colorProbe = false;
+        options.colorFromCache = true;
         VideoDecoder dec(file, options);
         const VideoStreamInfo& info = dec.Info();
         ViewportSource s;
@@ -967,7 +981,8 @@ FrameStore::LoadResult FrameStore::LoadVideo(const Key& key, const ViewportSourc
         if (!rt.decoder) {
             VideoDecoder::Options o;
             o.probe = rt.openedOnce;  // TASK-0076: reopened (a task runs: NVDEC is let go after every frame) - not news in the log
-            o.colorProbe = false;     // TASK-0078: frames for the viewport, read by the legacy fields (viewDecode)
+            o.colorProbe = false;     // TASK-0078: frames for the viewport - no look of its own
+            o.colorFromCache = true;  // the probe's cached look, as VideoSource (rt.color: View() of that reading)
             rt.decoder = std::make_unique<VideoDecoder>(src.path, o);
             rt.openedOnce = true;
             rt.color = ResolveColor(rt.decoder->Info()).View();

@@ -348,7 +348,8 @@ std::vector<StageSchema> Build() {
                     ParamWidget::Select, "Кривая перед моделью: модель ждёт SDR sRGB. Для обычного видео — «без изменений»."),
                "Вход", true),
             In(Enum("input_transfer", "Входная кривая", "srgb", {{"srgb", "sRGB", ""}, {"linear", "линейная", ""}, {"pq", "PQ", ""}, {"hlg", "HLG", ""}},
-                    ParamWidget::Select, "Как закодирован вход: sRGB — обычное видео; линейная; PQ/HLG — HDR. Результат всегда SDR."),
+                    ParamWidget::Select, "Как закодирован вход: sRGB — обычное видео; линейная; PQ/HLG — для HDR-кадров без разметки. Видео PQ/HLG программа сама "
+                    "переводит в SDR — к нему кривая не применяется."),
                "Вход", true),
             // two decimals: the v1 migration stores log2 of the old multiplier at 0.01 EV (1.5 -> 0.58)
             In(Decimals(Display(Number("exposure", "Экспозиция", ParamType::Float, 0.0, -8.0, 8.0, 0.1, ParamWidget::Spin,

@@ -10,6 +10,7 @@
 #include "gpu/GpuFrameCache.h"
 #include "io/VideoDecoder.h"
 #include "pipeline/Pipeline.h"
+#include "stages/StageColour.h"
 #include "stages/depth/DepthPreprocess.h"
 #include "stages/depth/StubDepthEstimator.h"
 #include "stages/depth/TrtDepthEstimator.h"
@@ -209,6 +210,7 @@ void DepthStage::Finalize(int64_t index, PassImage depth, const ScaleShift& appl
             m.fps = options_.fps;
             m.sourceFile = options_.sourceFile;
             m.sourceHash = options_.sourceHash;
+            m.sourceFormat = options_.sourceFormat;  // TC-2: empty - not written (Manifest::ToJson)
             m.model = estimator_->Describe().value("model", estimator_->Name());
             m.depth.units = estimator_->IsMetric() ? "meters" : "relative";
             m.depth.relative = !estimator_->IsMetric();
@@ -225,6 +227,7 @@ void DepthStage::Finalize(int64_t index, PassImage depth, const ScaleShift& appl
                 d.fps = m.fps;
                 d.sourceFile = m.sourceFile;
                 d.sourceHash = m.sourceHash;
+                d.sourceFormat = m.sourceFormat;
                 d.model = m.model;
                 d.depth = m.depth;
                 d.stageParams = m.stageParams;
@@ -282,9 +285,14 @@ void DepthStage::Shutdown() {
     initialized_ = false;
 }
 
-DepthRunResult RunDepth(VideoDecoder& decoder, D3D12Device& device, DepthStageOptions options, int64_t maxFrames, const std::function<void(int64_t)>& progress) {
+namespace {
+DepthRunResult RunDepthWriting(VideoDecoder& decoder, D3D12Device& device, DepthStageOptions options, int64_t maxFrames, const std::function<void(int64_t)>& progress) {
     const auto& info = decoder.Info();
-    options.color = ResolveColor(info).Guide();
+    // TC-2: the guide colour (an HDR source as SDR BT.709 from HDR) and the label with its guide token - process, the standalone command
+    // and the GUI's stage run alike (process stamps its own label over it)
+    const ColorPlan plan = ResolveColor(info);
+    options.color = plan.Guide();
+    options.sourceFormat = StageSourceFormat(info, plan.GuideToken());
     options.fps = info.frameRate;
     Pipeline pipeline(device, 4);
     auto stage = std::make_unique<DepthStage>(options);
@@ -295,6 +303,7 @@ DepthRunResult RunDepth(VideoDecoder& decoder, D3D12Device& device, DepthStageOp
     int64_t n = 0;
     while (maxFrames < 0 || n < maxFrames) {
         if (!decoder.NextFrame(frame)) break;
+        RequireOneColourClass(decoder, plan, "depth");  // TC-2: a frame of another class is not read with this plan's colour
         GpuFrameCache::Slot& slot = pipeline.Cache().Acquire(frame.index, frame.desc);
         (void)slot;
         pipeline.ProcessFrame(frame);
@@ -310,6 +319,14 @@ DepthRunResult RunDepth(VideoDecoder& decoder, D3D12Device& device, DepthStageOp
     r.stabilize = StabilizeModeName(raw->Stabilizer().GetMode());
     pipeline.Shutdown();
     return r;
+}
+}  // namespace
+
+DepthRunResult RunDepth(VideoDecoder& decoder, D3D12Device& device, DepthStageOptions options, int64_t maxFrames, const std::function<void(int64_t)>& progress) {
+    std::vector<std::filesystem::path> dirs;  // the folders the run writes (DepthStage::RawDir / DlssDir)
+    if (!options.outputDir.empty()) dirs.push_back(options.outputDir / "depth_raw");
+    if (!options.outputDir.empty() && options.writeDlss) dirs.push_back(options.outputDir / "depth_dlss");
+    return WithoutClassChangeDebris("depth", dirs, [&] { return RunDepthWriting(decoder, device, std::move(options), maxFrames, progress); });
 }
 
 }  // namespace dlssvid

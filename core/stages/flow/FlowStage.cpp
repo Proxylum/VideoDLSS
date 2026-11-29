@@ -8,6 +8,7 @@
 #include "gpu/GpuFrameCache.h"
 #include "io/VideoDecoder.h"
 #include "pipeline/Pipeline.h"
+#include "stages/StageColour.h"
 #include "stages/flow/StubFlowEstimator.h"
 #include "util/Error.h"
 #include "util/Log.h"
@@ -80,6 +81,7 @@ void FlowStage::EnsureWriters(uint32_t w, uint32_t h) {
     m.fps = options_.fps;
     m.sourceFile = options_.sourceFile;
     m.sourceHash = options_.sourceHash;
+    m.sourceFormat = options_.sourceFormat;  // TC-2: empty - not written (Manifest::ToJson)
     m.model = estimator_->Describe().value("model", estimator_->Name());
     m.stageParams = estimator_->Describe();
     rawWriter_ = std::make_unique<PassWriter>(RawDir(), m);
@@ -89,6 +91,7 @@ void FlowStage::EnsureWriters(uint32_t w, uint32_t h) {
         d.fps = m.fps;
         d.sourceFile = m.sourceFile;
         d.sourceHash = m.sourceHash;
+        d.sourceFormat = m.sourceFormat;
         d.model = m.model;
         d.stageParams = m.stageParams;
         d.stageParams["dilate"] = options_.convert.dilateRadius;
@@ -249,9 +252,19 @@ void FlowStage::Shutdown() {
     initialized_ = false;
 }
 
-FlowRunResult RunFlow(VideoDecoder& decoder, D3D12Device& device, FlowStageOptions options, int64_t maxFrames, const std::function<void(int64_t)>& progress) {
+bool FlowTakesGpuFrames(const ColorPlan& plan, bool hwaccel) { return plan.legacy && hwaccel; }
+
+void ApplyGuideColour(FlowStageOptions& options, const ColorPlan& plan) {
+    options.color = plan.Guide();
+    if (!plan.legacy) options.estimator.extra["input"] = "abgr";  // OfaFlowEstimator::Init's spelling
+}
+
+namespace {
+FlowRunResult RunFlowWriting(VideoDecoder& decoder, D3D12Device& device, FlowStageOptions options, int64_t maxFrames, const std::function<void(int64_t)>& progress) {
     const auto& info = decoder.Info();
-    options.color = ResolveColor(info).Guide();
+    const ColorPlan plan = ResolveColor(info);
+    ApplyGuideColour(options, plan);  // TC-2: process, the standalone command and the GUI's stage run alike
+    options.sourceFormat = StageSourceFormat(info, plan.GuideToken());
     options.fps = info.frameRate;
     Pipeline pipeline(device, 4);
     auto stage = std::make_unique<FlowStage>(options);
@@ -261,9 +274,10 @@ FlowRunResult RunFlow(VideoDecoder& decoder, D3D12Device& device, FlowStageOptio
     CpuFrame frame;
     GpuFrame gpu;
     int64_t n = 0;
-    const bool wantGpu = decoder.UsingHwAccel();
+    const bool wantGpu = FlowTakesGpuFrames(plan, decoder.UsingHwAccel());
     while (maxFrames < 0 || n < maxFrames) {
         if (!decoder.NextFrame(frame, wantGpu ? &gpu : nullptr, true)) break;
+        RequireOneColourClass(decoder, plan, "flow");  // TC-2: a frame of another class is not read with this plan's colour
         pipeline.Cache().Acquire(frame.index, frame.desc);
         pipeline.ProcessFrame(frame, wantGpu && gpu.Valid() ? &gpu : nullptr);
         ++n;
@@ -277,6 +291,14 @@ FlowRunResult RunFlow(VideoDecoder& decoder, D3D12Device& device, FlowStageOptio
     r.estimator = raw->Estimator().Describe();
     pipeline.Shutdown();
     return r;
+}
+}  // namespace
+
+FlowRunResult RunFlow(VideoDecoder& decoder, D3D12Device& device, FlowStageOptions options, int64_t maxFrames, const std::function<void(int64_t)>& progress) {
+    std::vector<std::filesystem::path> dirs;  // the folders the run writes (FlowStage::RawDir / DlssDir)
+    if (!options.outputDir.empty()) dirs.push_back(options.outputDir / "mv_raw");
+    if (!options.outputDir.empty() && options.writeDlss) dirs.push_back(options.outputDir / "mv_dlss");
+    return WithoutClassChangeDebris("flow", dirs, [&] { return RunFlowWriting(decoder, device, std::move(options), maxFrames, progress); });
 }
 
 }  // namespace dlssvid

@@ -5,6 +5,9 @@
 
 #include <cmath>
 
+#include "ParamText.h"
+#include "pipeline/PassFingerprint.h"
+
 namespace dlssvid {
 
 namespace {
@@ -93,28 +96,42 @@ QString ClassText(SourceClass c) {
 
 QString ClassText(SourceClass c, int primaries) { return c == SourceClass::Wide && primaries != 9 ? Tr("SDR, матрица BT.2020") : ClassText(c); }
 
-// TASK-0079: «Обработка ролика …» - the class as it reads after «ролика»
+// TASK-0079: «… ролик %1 пишется …» - the class as it reads after «ролик(а)»
 QString ClipClassText(const SourceColor& c) {
     if (c.cls == SourceClass::Log) return Tr("с лог-кривой");
     if (c.cls == SourceClass::Wide && c.effective.primaries != 9) return Tr("SDR с матрицей BT.2020");
     return ClassText(c.cls, c.effective.primaries);
 }
 
-// what processing waits for (ColourStop::NotYet), by the class: «обработка %1 — в следующей версии»
-QString NotYetText(const SourceColor& c) {
-    if (c.Note("source.layers_differ") || c.cls == SourceClass::Legacy) return Tr("такого ролика");  // layers that disagree
-    switch (c.cls) {
-        case SourceClass::Pq:
-        case SourceClass::Hlg: return Tr("HDR");
-        case SourceClass::Wide: return Tr("широкого охвата");
-        case SourceClass::Log: return Tr("лог-кривой");
-        case SourceClass::Legacy: break;
-    }
-    return Tr("такого ролика");
-}
+// what processing waits for (ColourStop::OtherGamut: PQ / HLG under primaries the SDR reading does not convert): «обработка %1 — в
+// следующей версии»
+QString OtherGamutText(const SourceColor& c) { return Tr("HDR с охватом %1").arg(GamutText(c.effective.primaries)); }
 
 // passthrough writes the effective tags - and the HDR records of PQ / HLG only
 QString AsItIsText(const SourceColor& c) { return c.Hdr() ? Tr("как есть, с HDR") : Tr("как есть, с его тегами цвета"); }
+
+// TASK-0082 (HDR step TC-2): what SDR from HDR is read from (convert.to_sdr) - «HDR PQ», «HDR HLG»
+QString HdrFromText(const SourceColor& c) { return c.cls == SourceClass::Hlg ? Tr("HDR HLG") : Tr("HDR PQ"); }
+
+// TASK-0082: «мастеринг до 4000 нит, MaxCLL 4000» - what is brighter than the peak of 1000 nits the SDR reading takes, as ProcessingNotes
+// finds it (convert.above_1000: the mastering's maximum, MaxCLL); empty when neither is above
+QString AboveText(const SourceColor& c) {
+    QStringList parts;
+    if (c.hdr.mdcv && c.hdr.mdcv->hasLuminance && c.hdr.mdcv->maxLum.Value() > 1000.0)
+        parts << Tr("мастеринг до %1 нит").arg(Nits(c.hdr.mdcv->maxLum.Value()));
+    if (c.hdr.cll && c.hdr.cll->maxCll > 1000) parts << QString("MaxCLL %1").arg(c.hdr.cll->maxCll);
+    return parts.join(", ");
+}
+
+// TASK-0082: the guide a note names (convert.guide_unlabelled: the core's text starts with its pass - "depth_dlss carries no label ...",
+// ProcessRunner's CheckInputsColour), with its stage in the cards' words; empty when the text starts with no guide's pass
+QString GuideOfNote(const PlanNote& n, QString* stage) {
+    const std::string pass = n.text.substr(0, n.text.find(' '));
+    const std::string owner = pass.rfind("depth_", 0) == 0 || pass.rfind("mv_", 0) == 0 ? StageForPass(pass) : std::string();
+    if (owner.empty()) return QString();
+    *stage = StageName(owner);
+    return Q(pass);
+}
 }  // namespace
 
 QString ColourNoteText(const SourceColor& c, const ColourNote& n) {
@@ -160,11 +177,12 @@ QString ColourNoteText(const SourceColor& c, const ColourNote& n) {
 QString ColourStopShortText(ColourStop stop, const SourceColor& c) {
     switch (stop) {
         case ColourStop::None: return QString();
-        case ColourStop::NotYet: return Tr("обработка %1 — в следующей версии").arg(NotYetText(c));
         case ColourStop::Matrix: return Tr("обработка этой матрицы не поддерживается");
         case ColourStop::DolbyVisionIpt:
         case ColourStop::RgbHdr: return Tr("цвет источника не поддерживается");
         case ColourStop::NoContainerTags: return Tr("контейнер не хранит теги цвета");
+        case ColourStop::OtherGamut: return Tr("обработка %1 — в следующей версии").arg(OtherGamutText(c));
+        case ColourStop::LayersDiffer: return Tr("обработка ролика с разной разметкой слоёв не поддерживается");
     }
     return QString();
 }
@@ -173,11 +191,6 @@ QString ColourStopText(ColourStop stop, const SourceColor& c) {
     const QString passthrough = Tr("«Обработать» без стадий («только кодирование») запишет ролик %1").arg(AsItIsText(c));
     switch (stop) {
         case ColourStop::None: return QString();
-        case ColourStop::NotYet:
-            if (c.Note("source.layers_differ"))
-                return Tr("Слои ролика размечены по-разному (%1: %2; параметры кодека: %3): обработка такого ролика появится в следующей версии. %4")
-                    .arg(LayersTextInside(c), ClassText(c.cls, c.effective.primaries), ClassText(c.rawCls, c.stream.primaries), passthrough);
-            return Tr("Обработка ролика %1 появится в следующей версии: сейчас его цвета вышли бы неверными. %2").arg(ClipClassText(c), passthrough);
         case ColourStop::Matrix:
             return Tr("Матрица %1: обработка не поддерживается. %2").arg(MatrixText(c.effective.matrix), passthrough);
         case ColourStop::DolbyVisionIpt:
@@ -191,6 +204,12 @@ QString ColourStopText(ColourStop stop, const SourceColor& c) {
         case ColourStop::NoContainerTags:  // the GUI keeps the project's result extension: it is set with the project (project --result)
             return Tr("Этот контейнер не хранит теги цвета: ролик %1 пишется только в .mp4, .mov или .mkv — укажите такой результат проекта")
                 .arg(ClipClassText(c));
+        case ColourStop::OtherGamut:  // TC-2: the SDR reading converts BT.2020 and BT.709 only
+            return Tr("%1 с охватом %2: перевод в SDR умеет только BT.2020 и BT.709 — обработка появится вместе с HDR-результатом. %3")
+                .arg(ClassText(c.cls), GamutText(c.effective.primaries), passthrough);
+        case ColourStop::LayersDiffer:  // TC-2: the user's decision 2026-11-27 - no processing
+            return Tr("Слои ролика размечены по-разному (%1: %2; параметры кодека: %3): обработка такого ролика не поддерживается. %4")
+                .arg(LayersTextInside(c), ClassText(c.cls, c.effective.primaries), ClassText(c.rawCls, c.stream.primaries), passthrough);
     }
     return QString();
 }
@@ -224,7 +243,50 @@ QString PlanNoteText(const SourceColor& c, const PlanNote& n) {
     if (n.key == "encode.cll_invalid")
         return Tr("Уровень света (MaxCLL / MaxFALL) с одним нулём или вне полей этого контейнера — он не перенесётся");
     if (n.key == "encode.no_amve") return Tr("Условия просмотра (ambient viewing environment) в этот контейнер не переносятся");
+    // TASK-0082 (HDR step TC-2): what processing does to a source off the SDR path (scope "convert"), the inputs of a stage off made
+    // from another colour reading, and how such a result is written
+    if (n.key == "convert.to_sdr")
+        return Tr("Результат — SDR BT.709 из %1 (BT.2390, пик 1000 нит, белый 203 нит), с тегами BT.709 и диапазоном источника; без стадий — как "
+                  "есть, с HDR")
+            .arg(HdrFromText(c));
+    if (n.key == "convert.above_1000") {  // PQ only: HLG's OOTF peaks at 1000 nits
+        const QString above = AboveText(c);
+        return (above.isEmpty() ? Tr("Источник ярче 1000 нит") : Tr("Источник ярче 1000 нит (%1)").arg(above)) +
+               Tr(": перевод в SDR берёт пик 1000 нит — блики ярче станут белыми");
+    }
+    if (n.key == "convert.twelve_bit")
+        return (c.bitDepth > 0 ? Tr("Источник в %1 бит").arg(c.bitDepth) : Tr("Источник в 12 бит и больше")) +
+               Tr(": пассы (EXR half) хранят около 11 бит");
+    if (n.key == "convert.full_range")  // what the container keeps of it is encode.range_lost's
+        return Tr("Полный диапазон источника: обработка его сохраняет (о кодеке или контейнере, которые диапазон не хранят, — отдельное предупреждение)");
+    if (n.key == "convert.nr_curve_not_applied")  // the curve asked is on the card: not repeated
+        return Tr("Улучшение: входная кривая не применяется — на вход приходят кадры SDR BT.709 из HDR");
+    if (n.key == "convert.guide_unlabelled") {
+        QString stage;
+        const QString pass = GuideOfNote(n, &stage);
+        return (pass.isEmpty() ? Tr("Пасс глубины или векторов движения") : Tr("Пасс %1 (стадия «%2»)").arg(pass, stage)) +
+               Tr(" без метки цвета источника (из прежней версии или импортирован): если он сделан из этого ролика, включите его стадию — она "
+                  "переделает пасс по картинке, которую стадии читают сейчас");
+    }
+    if (n.key == "convert.scenes_before")
+        return Tr("Список склеек найден при другом чтении цвета источника (или прежней версией), а не на картинке, которую стадии читают сейчас: "
+                  "включите стадию «Склейки», чтобы найти склейки заново");
+    if (n.key == "encode.as_is") return Tr("Цветового пасса нет: ролик пишется %1").arg(AsItIsText(c));  // only guides on
+    if (n.key == "encode.untagged_matrix")  // SDR from HDR into a container without colour tags (AVI)
+        return Tr("Этот контейнер не хранит теги цвета: плееры возьмут матрицу по высоте кадра (BT.601 ниже 720 строк), а результат — BT.709; "
+                  "укажите результат проекта .mp4, .mov или .mkv");
     return Q(n.text);
+}
+
+QString ColourReadingChangeText(std::string_view was, std::string_view now) {
+    const SourceFormatParts a = ParseSourceFormat(was), b = ParseSourceFormat(now);
+    if (a.layout != b.layout || !(a.orientation == b.orientation) || a.colour == b.colour) return QString();
+    auto hdr = [](std::string_view t) {  // "c.pq.sdr1", "g.hlg.sdr1": the domain after the role
+        if (t.size() < 2) return false;
+        const std::string_view domain = t.substr(2, t.find('.', 2) - 2);
+        return domain == "pq" || domain == "hlg";
+    };
+    return hdr(a.colour) || hdr(b.colour) ? Tr("изменилось чтение цвета HDR-источника") : Tr("изменилось чтение цвета источника");
 }
 
 QString SourceColourText(const SourceColor& c, QString* tip) {
@@ -241,7 +303,7 @@ QString SourceColourText(const SourceColor& c, QString* tip) {
     } else if (c.refuseAll == ColourRefusal::RgbHdr) {
         text = c.rgbLayout ? Tr("RGB-поток HDR / BT.2020 — не поддерживается")
                            : Tr("Матрица RGB при YUV-раскладке (HDR / BT.2020) — не поддерживается");
-    } else if (c.refuseProcessing == ColourRefusal::Matrix) {
+    } else if (ProcessStopOf(c) == ColourStop::Matrix) {  // 10 / 14, and off the legacy path a matrix the reading has no Y'CbCr for
         text = Tr("%1 — обработка не поддерживается").arg(MatrixText(e.matrix));
     } else {
         QStringList parts;
@@ -265,12 +327,25 @@ QString SourceColourText(const SourceColor& c, QString* tip) {
         lines << Tr("Матрица %1 (%2), охват %3 (%4), кривая %5 (%6), диапазон %7 (%8)")
                      .arg(Q(MatrixName(e.matrix)), FromText(c.matrixFrom), Q(PrimariesName(e.primaries)), FromText(c.primariesFrom), Q(TrcName(e.trc)),
                           FromText(c.trcFrom), Q(RangeName(e.range)), FromText(c.rangeFrom));
+        // what processing gives - the stop ResolveColor takes (ProcessStopOf), so the card promises no SDR where the plan stops
+        const ColourStop stop = ProcessStopOf(c);
         if (c.refuseAll != ColourRefusal::None)
             lines << Tr("Ни обработка, ни запись как есть: такой ролик не поддерживается");
-        else if (c.refuseProcessing == ColourRefusal::Matrix)  // no later version lifts it
+        else if (stop == ColourStop::Matrix)  // no later version lifts it
             lines << Tr("Обработка этой матрицы не поддерживается; без стадий («только кодирование») ролик пишется %1").arg(AsItIsText(c));
-        else if (!c.legacyPath)
-            lines << Tr("Обработка %1 — в следующей версии; без стадий («только кодирование») ролик пишется %2").arg(NotYetText(c), AsItIsText(c));
+        else if (stop == ColourStop::OtherGamut)
+            lines << Tr("Перевод в SDR умеет только охваты BT.2020 и BT.709: обработка %1 — в следующей версии; без стадий («только кодирование») "
+                        "ролик пишется %2")
+                         .arg(OtherGamutText(c), AsItIsText(c));
+        else if (stop == ColourStop::LayersDiffer)
+            lines << Tr("Обработка ролика с разной разметкой слоёв не поддерживается; без стадий («только кодирование») ролик пишется %1")
+                         .arg(AsItIsText(c));
+        else if (c.Hdr())  // PQ / HLG under BT.2020 or BT.709 primaries
+            lines << Tr("Обработка: SDR BT.709 из HDR (BT.2390, пик 1000 нит, белый 203 нит); без стадий — как есть, с HDR");
+        else if (!c.legacyPath)  // wide gamut, log
+            lines << Tr("Обработка: коды как есть, под тегами источника");
+        // TC-2: the viewport reads the codes (ColorPlan::View) - an HDR source shows washed out there until the viewport converts
+        if (!c.legacyPath && c.Hdr()) lines << Tr("Вьюпорт пока показывает HDR без перевода — файл это не затрагивает");
         for (const ColourNote& n : c.notes) lines << ColourNoteText(c, n);
         *tip = lines.join('\n');
     }

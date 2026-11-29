@@ -399,6 +399,17 @@ bool AppModel::removeControlMask(QString* error) {
 }
 
 void AppModel::reloadSources() {
+    // TC-2 review r3: the viewport reads the source's colour by the first look a probe cached (FrameStore::VideoSource looks at no frame
+    // itself), and the first probe of a file just opened - refreshPlan's, below - comes after the sources are set: the source is probed
+    // first (FrameStore::ProbeSourceLook, as `dlssvid render` does), so a mixed-signalling source is shown (and its proxy read) by its first
+    // frame from the first open on, as info and the card say. Its look is cached: refreshPlan's probe decodes nothing again (a look at a
+    // file written in the 2 s before it is not taken from the cache - FirstLookIfCached: the viewport reads such a file by its tags until
+    // its sources are set again); a file that does not open: the plan's own probe says why.
+    // Review r10: the result video likewise (VideoSource takes a cached look for every video: unprobed, the result would read by its tags
+    // or by a look some other reader happened to cache - another project's source, a proxy check); one that does not open: nothing.
+    // A video a run encodes into (TASK-0070) is let go: the viewport does not show it
+    if (hasProject() && !isReleased(project_.sourceVideo)) FrameStore::ProbeSourceLook(project_.sourceVideo);
+    if (hasProject() && !isReleased(project_.resultVideo)) FrameStore::ProbeSourceLook(project_.resultVideo);
     store_->SetSources(viewportSources(controlMaskBusy_));
     heardRefusal_.clear();  // TASK-0076: the new sources' refusals are heard (the file may have been written again)
     if (!controlMaskBusy_) controlMask_ = ReadControlMaskState(project_.passesRoot);  // while importing it stays «Importing»
@@ -1343,7 +1354,7 @@ AppModel::StageCardState AppModel::cardState(const std::string& stage) const {
     if (!d) {
         // TASK-0076: the source's refusal is said once, under «Что получится» - a card gets a short line, not the whole paragraph
         st.state = sourceRefusalSaid()   ? SourceRefusedShortText()
-                   : colourStopSaid_      ? ColourStopShortText(colourStop_ != ColourStop::None ? colourStop_ : colourStopAll_, sourceInfo_.color)  // TASK-0079
+                   : colourStopSaid_      ? ColourStopShortText(colourStopSaidKind_, sourceInfo_.color)  // TASK-0079; TC-2: also the output's (a wide gamut into .avi)
                    : planError_.isEmpty() ? tr("—")
                                           : planError_;
         return st;
@@ -1438,6 +1449,9 @@ AppModel::StageCardState AppModel::cardState(const std::string& stage) const {
                     st.state = !o.rotate && o.hflip ? tr("пересчёт: источник теперь показывается отражённым")
                                : o.hflip            ? tr("пересчёт: источник теперь показывается повёрнутым и отражённым")
                                                     : tr("пересчёт: источник теперь показывается повёрнутым");
+                } else if (was.is_string() && now.is_string()) {  // TASK-0082 (HDR step TC-2): the same file read in another colour
+                    if (const QString colour = ColourReadingChangeText(was.get<std::string>(), now.get<std::string>()); !colour.isEmpty())
+                        st.state = tr("пересчёт: %1").arg(colour);
                 }
             }
         } else if (d->kind == "forced") {

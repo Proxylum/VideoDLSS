@@ -11,6 +11,7 @@
 #include "pipeline/PassVersions.h"
 #include "pipeline/Pipeline.h"
 #include "stages/ParamSchema.h"
+#include "stages/StageColour.h"
 #include "stages/nr/NrLowpass.h"
 #include "util/Error.h"
 #include "util/Log.h"
@@ -134,6 +135,22 @@ nlohmann::json NrAbJson(const NrStageOptions& o) {
     return j;
 }
 
+TonemapOptions NrTonemapOf(const NrStageOptions& o) {
+    TonemapOptions t = o.tonemap;
+    if (o.fromHdr) t.inputTransfer = "srgb";  // the decode made SDR BT.709 of the HDR: a second curve would bend it again
+    return t;
+}
+
+nlohmann::json NrTonemapRecord(const NrStageOptions& o) {
+    const TonemapOptions t = NrTonemapOf(o);
+    nlohmann::json j = {{"curve", t.curve}, {"input_transfer", t.inputTransfer}, {"exposure_ev", t.exposureEv}};
+    if (t.inputTransfer != o.tonemap.inputTransfer) {  // asked and not applied: said, the settings note names both
+        j["input_transfer_asked"] = o.tonemap.inputTransfer;
+        j["input_transfer_note"] = kNrInputTransferNote;
+    }
+    return j;
+}
+
 std::vector<std::string> NrAbProblems(const NrStageOptions& o) {
     std::vector<std::string> p;
     if (o.mvScale != "unit" && o.mvScale != "auto") p.push_back("--mv-scale must be unit | auto (got '" + o.mvScale + "')");
@@ -155,6 +172,7 @@ void NrStage::Init(const StageConfig& config, D3D12Device& device) {
         for (const auto& p : problems) all += (all.empty() ? "" : "; ") + p;
         Throw("nr: " + all);
     }
+    tonemap_ = NrTonemapOf(options_);     // TC-2: what is applied (the schema checked the value asked)
     bypass_ = options_.intensity == 0.f;  // PR-7: the edit strength 0 is the frame itself - the model, its guides and masks are not needed
     stats_.bypass = bypass_;
     // PR-13 (spec §2d): a cut matters only to a history - the model's (guides: with mv it keeps one) or the flicker filter's; the bypass
@@ -166,6 +184,9 @@ void NrStage::Init(const StageConfig& config, D3D12Device& device) {
     if (!options_.colorDir.empty()) {
         colorReader_.emplace(PassReader::Open(options_.colorDir));
         if (colorReader_->Man().channels.size() < 3) Throw("nr: --color-dir must be a colour pass (color_sr)");
+        // TC-2: the colour this source reads as - a pass of another domain (exported codes, made before HDR was read) is recomputed
+        const std::string name = colorReader_->Man().pass.empty() ? std::string("color_sr") : colorReader_->Man().pass;
+        if (const std::string why = PassColourMismatch(colorReader_->Man(), options_.passColour, name); !why.empty()) Throw("nr: " + why);
     }
     if (!options_.depthDir.empty() && !bypass_) {
         depthReader_.emplace(PassReader::Open(options_.depthDir));
@@ -317,9 +338,11 @@ void NrStage::Setup(uint32_t w, uint32_t h) {
     if (!options_.outputDir.empty()) {
         Manifest m = Manifest::ForPass(PassKind::ColorNr, w, h, options_.format);
         m.fps = options_.fps;
-        m.colorspace = "srgb";
+        m.colorspace = options_.passColour.colorspace;  // TC-2: the plan's colour - srgb (log of a log source); primaries off the SDR path only
+        m.primaries = options_.passColour.primaries;
         m.sourceFile = options_.sourceFile;
         m.sourceHash = options_.sourceHash;
+        m.sourceFormat = options_.sourceFormat;  // the label with the colour token; empty - not written
         m.stageParams = bypass_ ? nlohmann::json{{"backend", options_.backend}, {"bypass", true}} : backends_[0]->Describe();
         m.stageParams["passes"] = stats_.passes;          // model passes: 0 in the bypass (the estimates read it)
         if (const std::string px = options_.sar.Stamp(); !px.empty()) m.stageParams["pixel_aspect"] = px;  // TASK-0073: what `process` encodes by
@@ -334,7 +357,7 @@ void NrStage::Setup(uint32_t w, uint32_t h) {
         m.stageParams["temporal_threshold"] = options_.temporalThreshold;
         m.stageParams["temporal"] = options_.temporal;
         m.stageParams["skin_blend"] = options_.skinBlend;
-        m.stageParams["tonemap"] = {{"curve", options_.tonemap.curve}, {"input_transfer", options_.tonemap.inputTransfer}, {"exposure_ev", options_.tonemap.exposureEv}};
+        m.stageParams["tonemap"] = NrTonemapRecord(options_);  // TC-2: the input transfer applied (and the one asked, when it was not)
         m.stageParams["guides"] = options_.useGuides;
         m.stageParams["masks"] = stats_.masks;
         // TASK-0060 (C0): each mask its own texture size - the mark that tells a standalone pass made after the fix (adoptable with masks
@@ -360,6 +383,8 @@ void NrStage::Setup(uint32_t w, uint32_t h) {
         if (nlohmann::json ab = NrAbJson(options_); !ab.empty()) m.stageParams["ab"] = std::move(ab);  // process never adopts it
         passManifest_ = std::move(m);  // the writer opens at the first output frame (OpenOutputs)
     }
+    if (tonemap_.inputTransfer != options_.tonemap.inputTransfer)
+        Log()->info("nr: input transfer {} not applied: the frames are SDR from HDR already", options_.tonemap.inputTransfer);
     if (bypass_) {
         Log()->info("nr: {} {}x{} — intensity 0: the model is not called (tonemap {} only)", backend, w, h, options_.tonemap.curve);
         return;
@@ -380,6 +405,7 @@ void NrStage::OpenOutputs() {
         eo.codec = options_.videoCodec;
         eo.frameRate = options_.fps.num > 0 ? options_.fps : Rational{30, 1};
         eo.sar = options_.sar;  // shown in its proportions (TASK-0073)
+        eo.color = options_.videoTags;  // TC-2: the result's tags (SDR from HDR bt709, wide gamut / log the source's); an SDR source's preview untagged
         encoder_ = std::make_unique<VideoEncoder>(options_.videoOut, FrameDesc{inW_, inH_, PixelFormat::Yuv420p}, eo);
         encoder_->Open();
     }
@@ -516,7 +542,7 @@ void NrStage::Process(FrameContext& ctx) {
     rp.mvHeight = in.mvHeight;
     const auto t0 = std::chrono::steady_clock::now();
     device_->ExecuteAndWait([&](ID3D12GraphicsCommandList* cl) {
-        tonemapper_->Run(cl, colorTex, proxy_.Get(), w, h, options_.tonemap);
+        tonemapper_->Run(cl, colorTex, proxy_.Get(), w, h, tonemap_);
         if (bypass_) return;  // intensity 0: the tone-mapped frame is the output
         ID3D12Resource* modelIn = proxy_.Get();
         if (reduced_) {
@@ -580,7 +606,7 @@ void NrStage::Process(FrameContext& ctx) {
     if (options_.uploadToGpu && slot) ctx.cache.UploadPass(*slot, "color_nr", rgb);
     if (encoder_) {
         CpuFrame yuv;
-        RgbToYuv420p(rgb, options_.color, yuv);
+        RgbToYuv420p(rgb, options_.videoColor.value_or(options_.color), yuv);  // TC-2: the result's matrix, not the decode's
         yuv.index = frame.index;
         yuv.pts = frame.index - options_.writeFrom;  // the video of a range starts at 0, not after F empty frames
         encoder_->WriteFrame(yuv);
@@ -639,9 +665,11 @@ void NrStage::Shutdown() {
 
 namespace {
 
-NrRunResult RunNrFrames(const VideoStreamInfo& info, D3D12Device& device, NrStageOptions options, const std::function<bool(CpuFrame&)>& next,
-                        int64_t maxFrames, const std::function<void(int64_t)>& progress, const nlohmann::json& params) {
-    options.color = ResolveColor(info).Colour();
+NrRunResult RunNrFrames(const VideoStreamInfo& info, const ColorPlan& plan, D3D12Device& device, NrStageOptions options,
+                        const std::function<bool(CpuFrame&)>& next, int64_t maxFrames, const std::function<void(int64_t)>& progress,
+                        const nlohmann::json& params) {
+    ApplyStageColour(options, plan, info, "nr");  // TC-2: process, the standalone command and the GUI's stage run alike
+    options.fromHdr = plan.FromHdr();
     options.fps = info.frameRate;
     options.sar = ColourPixelAspect(options.colorDir, info.sar, info.width, info.height);  // TASK-0073: of the colour NR reads
     options.uploadToGpu = false;  // single-stage run: nothing reads the slot
@@ -677,7 +705,15 @@ NrRunResult RunNrFrames(const VideoStreamInfo& info, D3D12Device& device, NrStag
 }  // namespace
 
 NrRunResult RunNr(VideoDecoder& decoder, D3D12Device& device, NrStageOptions options, int64_t maxFrames, const std::function<void(int64_t)>& progress, const nlohmann::json& params) {
-    return RunNrFrames(decoder.Info(), device, std::move(options), [&decoder](CpuFrame& f) { return decoder.NextFrame(f); }, maxFrames, progress, params);
+    const ColorPlan plan = ResolveColor(decoder.Info());
+    auto next = [&](CpuFrame& f) {
+        if (!decoder.NextFrame(f)) return false;
+        RequireOneColourClass(decoder, plan, "nr");  // TC-2: a frame of another class is not read with this plan's colour
+        return true;
+    };
+    std::vector<std::filesystem::path> dirs;  // the folder the run writes (NrStage::OutDir)
+    if (!options.outputDir.empty()) dirs.push_back(options.outputDir / "color_nr");
+    return WithoutClassChangeDebris("nr", dirs, [&] { return RunNrFrames(decoder.Info(), plan, device, std::move(options), next, maxFrames, progress, params); });
 }
 
 NrRunResult RunNrFromPasses(const VideoStreamInfo& info, D3D12Device& device, NrStageOptions options, int64_t from, int64_t count,
@@ -692,7 +728,7 @@ NrRunResult RunNrFromPasses(const VideoStreamInfo& info, D3D12Device& device, Nr
         ++index;
         return true;
     };
-    return RunNrFrames(info, device, std::move(options), next, count, progress, params);
+    return RunNrFrames(info, ResolveColor(info), device, std::move(options), next, count, progress, params);  // nothing decoded: no class check
 }
 
 }  // namespace dlssvid

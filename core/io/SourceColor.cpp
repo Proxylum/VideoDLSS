@@ -730,54 +730,94 @@ FirstLookColor LookOnce(const std::filesystem::path& path, FirstLook how) {
 int64_t FirstFrameDecodes() { return g_frameDecodes.load(); }
 int64_t FirstPacketPeeks() { return g_packetPeeks.load(); }
 
-FirstLookColor FirstLookCached(const std::filesystem::path& path, FirstLook how) {
-    if (how == FirstLook::None) return {};
+namespace {
+// The looks of FirstLookCached, by absolute path; one entry stands for the file of its size and modification time
+struct LookCache {
     struct Entry {
         uintmax_t size = 0;
         std::filesystem::file_time_type mtime, lookedAt;
         uint64_t used = 0;
         FirstLookColor look;
     };
-    static std::mutex mutex;
-    static std::map<std::wstring, Entry> cache;
-    static uint64_t clock = 0;
-    constexpr size_t kEntries = 64;
-    std::error_code ec, sizeEc, timeEc;
-    const auto abs = std::filesystem::absolute(path, ec);
-    const uintmax_t size = std::filesystem::file_size(abs, sizeEc);
-    const auto mtime = std::filesystem::last_write_time(abs, timeEc);
-    if (!ec) ec = sizeEc ? sizeEc : timeEc;  // no key without all three: looked at every time (and the look says why it failed)
+    std::mutex mutex;
+    std::map<std::wstring, Entry> entries;
+    uint64_t clock = 0;
+    static constexpr size_t kEntries = 64;
+};
+LookCache& Looks() {
+    static LookCache cache;
+    return cache;
+}
+// The file's key: its absolute path, size and modification time - ec when any of them cannot be read (no key: looked at every time,
+// and the look says why it failed)
+struct LookKey {
+    std::filesystem::path abs;
+    uintmax_t size = 0;
+    std::filesystem::file_time_type mtime;
+    std::error_code ec;
+};
+LookKey LookKeyOf(const std::filesystem::path& path) {
+    LookKey k;
+    std::error_code sizeEc, timeEc;
+    k.abs = std::filesystem::absolute(path, k.ec);
+    k.size = std::filesystem::file_size(k.abs, sizeEc);
+    k.mtime = std::filesystem::last_write_time(k.abs, timeEc);
+    if (!k.ec) k.ec = sizeEc ? sizeEc : timeEc;
+    return k;
+}
+// The cached look of the file `k` answering `how` (Packet is answered by a Decode too); nullopt: none. The cache's mutex held.
+std::optional<FirstLookColor> CachedLook(LookCache& cache, const LookKey& k, FirstLook how) {
     // as Sha256FileCached: a look at a file written just before it says nothing about the next one (the clock tick of the file time)
     // (a time ahead of the clock - a camera card's local time, a NAS whose clock runs fast - was not written in the tick before the look)
-    const auto settled = [](const Entry& e) { return e.lookedAt - e.mtime > std::chrono::seconds(2) || e.mtime - e.lookedAt > std::chrono::seconds(2); };
-    if (!ec) {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (auto it = cache.find(abs.wstring()); it != cache.end() && it->second.size == size && it->second.mtime == mtime && settled(it->second) &&
-                                                 (it->second.look.how == how || it->second.look.how == FirstLook::Decode)) {
-            it->second.used = ++clock;
-            return it->second.look;
-        }
+    const auto settled = [](const LookCache::Entry& e) {
+        return e.lookedAt - e.mtime > std::chrono::seconds(2) || e.mtime - e.lookedAt > std::chrono::seconds(2);
+    };
+    if (auto it = cache.entries.find(k.abs.wstring()); it != cache.entries.end() && it->second.size == k.size && it->second.mtime == k.mtime &&
+                                                       settled(it->second) && (it->second.look.how == how || it->second.look.how == FirstLook::Decode)) {
+        it->second.used = ++cache.clock;
+        return it->second.look;
+    }
+    return std::nullopt;
+}
+}  // namespace
+
+FirstLookColor FirstLookCached(const std::filesystem::path& path, FirstLook how) {
+    if (how == FirstLook::None) return {};
+    LookCache& cache = Looks();
+    const LookKey k = LookKeyOf(path);
+    if (!k.ec) {
+        std::lock_guard<std::mutex> lock(cache.mutex);
+        if (auto look = CachedLook(cache, k, how)) return *look;
     }
     const auto lookedAt = std::filesystem::file_time_type::clock::now();  // before the read: a write during it counts as after
     FirstLookColor look;
     try {
-        look = LookOnce(abs.empty() ? path : abs, how);
+        look = LookOnce(k.abs.empty() ? path : k.abs, how);
     } catch (const std::exception& e) {
         look = FirstLookColor{};
         look.how = how;
         look.error = e.what();
     }
-    if (!ec) {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (cache.size() >= kEntries && !cache.count(abs.wstring())) {
-            auto oldest = cache.begin();
-            for (auto it = cache.begin(); it != cache.end(); ++it)
+    if (!k.ec) {
+        std::lock_guard<std::mutex> lock(cache.mutex);
+        if (cache.entries.size() >= LookCache::kEntries && !cache.entries.count(k.abs.wstring())) {
+            auto oldest = cache.entries.begin();
+            for (auto it = cache.entries.begin(); it != cache.entries.end(); ++it)
                 if (it->second.used < oldest->second.used) oldest = it;
-            cache.erase(oldest);
+            cache.entries.erase(oldest);
         }
-        cache[abs.wstring()] = Entry{size, mtime, lookedAt, ++clock, look};
+        cache.entries[k.abs.wstring()] = LookCache::Entry{k.size, k.mtime, lookedAt, ++cache.clock, look};
     }
     return look;
+}
+
+std::optional<FirstLookColor> FirstLookIfCached(const std::filesystem::path& path, FirstLook how) {
+    if (how == FirstLook::None) return std::nullopt;
+    LookCache& cache = Looks();
+    const LookKey k = LookKeyOf(path);
+    if (k.ec) return std::nullopt;
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    return CachedLook(cache, k, how);
 }
 
 }  // namespace dlssvid

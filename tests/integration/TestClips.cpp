@@ -26,6 +26,7 @@ extern "C" {
 
 #include "io/VideoDecoder.h"
 #include "io/VideoEncoder.h"
+#include "passes/PassSequence.h"
 #include "util/Error.h"
 
 namespace dlssvid::test {
@@ -1050,6 +1051,220 @@ std::filesystem::path RepeatIvf(const std::filesystem::path& src, int copies, co
     put(ivf, 24, static_cast<uint64_t>(index), 4);
     std::ofstream(out, std::ios::binary) << ivf;
     return out;
+}
+
+// ---- TASK-0082 (HDR step TC-2) ----
+
+RawTags Tags(int m, int p, int t, int range) { return RawTags{m, p, t, range, 0}; }
+
+Mdcv Mastering(int maxNits) {
+    Mdcv m;
+    m.primaries[0][0] = {35400, 50000};
+    m.primaries[0][1] = {14600, 50000};
+    m.primaries[1][0] = {8500, 50000};
+    m.primaries[1][1] = {39850, 50000};
+    m.primaries[2][0] = {6550, 50000};
+    m.primaries[2][1] = {2300, 50000};
+    m.white[0] = {15635, 50000};
+    m.white[1] = {16450, 50000};
+    m.minLum = {1, 10000};
+    m.maxLum = {maxNits * 10000, 10000};
+    m.hasPrimaries = m.hasLuminance = true;
+    return m;
+}
+
+Mdcv Mastering1000() { return Mastering(1000); }
+
+ClipSpec Small(const char* codec, const char* pixFmt, int frames) {
+    ClipSpec s;
+    s.width = 64;
+    s.height = 48;
+    s.frames = frames;
+    s.codec = codec;
+    s.pixFmt = pixFmt;
+    return s;
+}
+
+ClipSpec PqFfv1Spec(const ClipHdr& hdr, RawTags tags) {
+    ClipSpec s = Small();
+    s.color = tags;
+    s.hdr = hdr;
+    return s;
+}
+
+std::filesystem::path PqFfv1(const std::filesystem::path& dir, const char* name, ClipHdr hdr, RawTags tags) {
+    return WriteClip(dir / name, PqFfv1Spec(hdr, tags));
+}
+
+ClipSpec HlgProResSpec() {
+    ClipSpec s = Small("prores_ks", "yuv422p10le");
+    s.color = Tags(9, 9, 14);
+    s.frameColor = [](int64_t) { return Tags(9, 9, 18); };
+    s.hdr.mastering = Mastering1000();
+    s.hdr.light = Cll{1000, 400};
+    s.hdr.ambient = Amve{{3140000, 10000}, {15635, 50000}, {16450, 50000}};
+    return s;
+}
+
+std::filesystem::path HlgProRes(const std::filesystem::path& dir, const char* name) { return WriteClip(dir / name, HlgProResSpec()); }
+
+CpuFrame FlatFrame(int64_t index, const FrameDesc& desc, const FlatPicture& picture) {
+    const int depth = desc.HighBitDepth() ? desc.bitDepth : 8;
+    auto fits = [&](const YuvCodes& c) {
+        for (const int v : {c.y, c.cb, c.cr})
+            if (v < 0 || v >= (1 << depth)) Throw("FlatFrame: code " + std::to_string(v) + " does not fit " + std::to_string(depth) + " bits");
+    };
+    fits(picture.fill);
+    const int sx = ChromaShiftX(desc.format), sy = ChromaShiftY(desc.format);
+    for (const CodePatch& p : picture.patches) {
+        fits(p.codes);
+        if (p.width == 0 || p.height == 0 || p.x + p.width > desc.width || p.y + p.height > desc.height)
+            Throw("FlatFrame: a patch off the " + std::to_string(desc.width) + "x" + std::to_string(desc.height) + " frame");
+        if (p.x % (1u << sx) || p.width % (1u << sx) || p.y % (1u << sy) || p.height % (1u << sy))
+            Throw("FlatFrame: a patch off the chroma grid of " + desc.Name() + " (its chroma would cover other pixels as well)");
+    }
+    CpuFrame f;
+    f.Allocate(desc);
+    f.index = index;
+    f.pts = index;
+    for (size_t plane = 0; plane < 3; ++plane) {
+        const int px = plane ? sx : 0, py = plane ? sy : 0;
+        const size_t cols = desc.PlaneCols(plane), rows = desc.PlaneHeight(plane);
+        for (size_t r = 0; r < rows; ++r)
+            for (size_t c = 0; c < cols; ++c) {
+                const size_t lx = c << px, ly = r << py;  // the first luma pixel the sample covers
+                const YuvCodes* codes = &picture.fill;
+                for (const CodePatch& p : picture.patches)
+                    if (lx >= p.x && lx < p.x + p.width && ly >= p.y && ly < p.y + p.height) codes = &p.codes;
+                const int v = plane == 0 ? codes->y : plane == 1 ? codes->cb : codes->cr;
+                if (desc.HighBitDepth()) f.Plane16(plane)[r * cols + c] = static_cast<uint16_t>(v);
+                else f.Plane(plane)[r * cols + c] = static_cast<uint8_t>(v);
+            }
+    }
+    return f;
+}
+
+std::filesystem::path WriteFlatClip(const std::filesystem::path& path, const ClipSpec& spec, const FlatPicture& picture) {
+    return WriteFlatClipWith(path, spec, [&picture](int64_t) { return picture; });
+}
+
+std::filesystem::path WriteFlatClipWith(const std::filesystem::path& path, const ClipSpec& spec,
+                                        const std::function<FlatPicture(int64_t)>& pictureOf) {
+    const FrameDesc desc = FrameDescFor(spec);
+    return WriteClipWith(path, spec, [&](int64_t i) { return FlatFrame(i, desc, pictureOf(i)); });
+}
+
+namespace {
+// Y', Cb and Cr of pixel (x, y) of a decoded frame of any Y'CbCr layout, by its descriptor (planar, semi-planar, packed; 8 .. 16 bits)
+YuvSample SampleOfFrame(const AVFrame* f, uint32_t x, uint32_t y) {
+    const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(f->format));
+    constexpr uint64_t notYuv = AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_PAL | AV_PIX_FMT_FLAG_BE | AV_PIX_FMT_FLAG_BITSTREAM | AV_PIX_FMT_FLAG_HWACCEL;
+    if (!d || d->nb_components < 3 || (d->flags & notYuv)) Throw(std::string("SampleAt: the frames are no Y'CbCr samples: ") + (d ? d->name : "?"));
+    if (x >= static_cast<uint32_t>(f->width) || y >= static_cast<uint32_t>(f->height))
+        Throw("SampleAt: pixel " + std::to_string(x) + "," + std::to_string(y) + " is off the " + std::to_string(f->width) + "x" +
+              std::to_string(f->height) + " frame");
+    YuvSample s;
+    s.bitDepth = d->comp[0].depth;
+    s.pixelFormat = d->name;
+    s.width = static_cast<uint32_t>(f->width);
+    s.height = static_cast<uint32_t>(f->height);
+    s.tags = FrameTagsOf(f);
+    int v[3] = {};
+    for (int c = 0; c < 3; ++c) {
+        const AVComponentDescriptor& comp = d->comp[c];
+        const uint32_t cx = c ? x >> d->log2_chroma_w : x, cy = c ? y >> d->log2_chroma_h : y;
+        const uint8_t* p =
+            f->data[comp.plane] + static_cast<ptrdiff_t>(cy) * f->linesize[comp.plane] + static_cast<ptrdiff_t>(cx) * comp.step + comp.offset;
+        const uint32_t word = comp.depth + comp.shift > 8 ? static_cast<uint32_t>(p[0]) | static_cast<uint32_t>(p[1]) << 8 : p[0];  // little-endian
+        v[c] = static_cast<int>((word >> comp.shift) & ((1u << comp.depth) - 1u));
+    }
+    s.codes = {v[0], v[1], v[2]};
+    return s;
+}
+}  // namespace
+
+YuvSample SampleAt(const std::filesystem::path& video, int64_t frameIndex, uint32_t x, uint32_t y) {
+    std::optional<YuvSample> sample;
+    int64_t decoded = 0;
+    AVFormatContext* fmt = nullptr;
+    AVCodecContext* ctx = nullptr;
+    AVPacket* pkt = av_packet_alloc();
+    AVFrame* frame = av_frame_alloc();
+    const std::string url = video.string();
+    auto release = [&] {
+        av_frame_free(&frame);
+        av_packet_free(&pkt);
+        avcodec_free_context(&ctx);
+        avformat_close_input(&fmt);
+    };
+    try {
+        CheckAv(avformat_open_input(&fmt, url.c_str(), nullptr, nullptr), "open");
+        CheckAv(avformat_find_stream_info(fmt, nullptr), "stream info");
+        const AVCodec* dec = nullptr;
+        const int vs = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, &dec, 0);
+        if (vs < 0 || !dec) Throw("SampleAt: no video stream or decoder in " + url);
+        if (dec->id == AV_CODEC_ID_AV1) Throw("SampleAt: AV1 has no software decoder in this build");
+        ctx = avcodec_alloc_context3(dec);
+        CheckAv(avcodec_parameters_to_context(ctx, fmt->streams[vs]->codecpar), "params");
+        ctx->thread_type = FF_THREAD_SLICE;  // frames in order, none held back by frame threads
+        CheckAv(avcodec_open2(ctx, dec, nullptr), "open decoder");
+        auto receive = [&] {
+            for (;;) {
+                const int err = avcodec_receive_frame(ctx, frame);
+                if (err == AVERROR(EAGAIN) || err == AVERROR_EOF) return;
+                CheckAv(err, "receive frame");
+                if (!sample && decoded++ == frameIndex) sample = SampleOfFrame(frame, x, y);
+                av_frame_unref(frame);
+            }
+        };
+        while (!sample && av_read_frame(fmt, pkt) >= 0) {
+            if (pkt->stream_index == vs) {
+                CheckAv(avcodec_send_packet(ctx, pkt), "send packet");
+                receive();
+            }
+            av_packet_unref(pkt);
+        }
+        if (!sample) {
+            CheckAv(avcodec_send_packet(ctx, nullptr), "flush");
+            receive();
+        }
+    } catch (...) {
+        release();
+        throw;
+    }
+    release();
+    if (!sample) Throw("SampleAt: " + url + " has " + std::to_string(decoded) + " frames, frame " + std::to_string(frameIndex) + " asked for");
+    return *sample;
+}
+
+YuvCodes CodesAt(const CpuFrame& f, uint32_t x, uint32_t y) {
+    if (x >= f.desc.width || y >= f.desc.height || f.data.size() < f.desc.ByteSize())
+        Throw("CodesAt: pixel " + std::to_string(x) + "," + std::to_string(y) + " is off the frame " + f.desc.Name());
+    const size_t cx = x >> ChromaShiftX(f.desc.format), cy = y >> ChromaShiftY(f.desc.format);
+    auto at = [&](size_t plane, size_t c, size_t r) -> int {
+        const size_t i = r * f.desc.PlaneCols(plane) + c;
+        return f.desc.HighBitDepth() ? f.Plane16(plane)[i] : f.Plane(plane)[i];
+    };
+    return {at(0, x, y), at(1, cx, cy), at(2, cx, cy)};
+}
+
+std::filesystem::path WriteColourPass(const std::filesystem::path& dir, const ColourPassSpec& spec) {
+    if (!Spec(spec.kind).isColor) Throw("WriteColourPass: " + std::string(ToString(spec.kind)) + " is no colour pass");
+    Manifest m = Manifest::ForPass(spec.kind, spec.width, spec.height, spec.format);
+    m.colorspace = spec.colorspace;
+    m.primaries = spec.primaries;
+    m.sourceFormat = spec.sourceFormat;
+    PassImage img = MakePassImage(spec.kind, spec.width, spec.height, PixelType::F32);  // the writer stores it in the manifest's type
+    for (uint32_t y = 0; y < spec.height; ++y)
+        for (uint32_t x = 0; x < spec.width; ++x) {
+            img.Set(x, y, 0, spec.r);
+            img.Set(x, y, 1, spec.g);
+            img.Set(x, y, 2, spec.b);
+        }
+    PassWriter w(dir, m);
+    for (int64_t i = 0; i < spec.frames; ++i) w.WriteFrame(i, img);
+    w.Finish();
+    return dir;
 }
 
 }  // namespace dlssvid::test

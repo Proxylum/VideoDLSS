@@ -32,6 +32,9 @@ struct FlowStageOptions {
     ColorInfo color;
     Rational fps;
     std::string sourceFile, sourceHash;
+    // TASK-0082 (HDR step TC-2): the label of the source with its guide colour token (SourceFormatLabel) for both manifests - empty (an SDR
+    // source): none written. RunFlow fills it; `process` stamps its own over it
+    std::string sourceFormat;
     bool uploadToGpu = true;
     bool computeWarpPsnr = true;
     std::function<void(int64_t frame, double warpPsnr)> onFrame;
@@ -101,6 +104,19 @@ struct FlowRunResult {
 };
 class VideoDecoder;
 class D3D12Device;
+class ColorPlan;
+// TASK-0082 (HDR step TC-2): OFA reads NVDEC's NV12 frames as they are - the codes of the legacy reading. Off the SDR path the flow takes
+// the host frames in the guide colour (Guide(): SDR BT.709 from HDR for PQ / HLG, the R'G'B' of the codes by the tag's matrix for wide
+// gamut and log): one rule for every such source - no GPU frames, OFA opened for ABGR8; NV12 from NVDEC on the SDR path only.
+// Whether RunFlow asks the decoder for GPU frames: `hwaccel` (UsingHwAccel) on the SDR path, as before; never off it.
+bool FlowTakesGpuFrames(const ColorPlan& plan, bool hwaccel);
+// The colour of the flow from the source's plan: `color` = Guide() (throws ColourUnsupported for a source whose processing stops); off the
+// SDR path also estimator.extra["input"] = "abgr" (OFA's config spelling; its manifest says "abgr8"). Not a user's parameter: the
+// fingerprint stays, the guide token of the label tells the domain.
+void ApplyGuideColour(FlowStageOptions& options, const ColorPlan& plan);
+// RunFlow fills color, the estimator's input, fps and sourceFormat from the decoder's source (process, the standalone command and the GUI's
+// stage run alike) and stops at the first frame of another colour class than the plan's (RequireOneColourClass, ColourClassChanged) with
+// what it wrote of mv_raw / mv_dlss removed (WithoutClassChangeDebris, stages/StageColour.h).
 FlowRunResult RunFlow(VideoDecoder& decoder, D3D12Device& device, FlowStageOptions options, int64_t maxFrames = -1,
                       const std::function<void(int64_t)>& progress = {});
 

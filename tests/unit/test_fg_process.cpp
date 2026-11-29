@@ -73,7 +73,7 @@ TEST_CASE("FgProcessArgs builds the child command line: pass dirs, parameters as
     CHECK(std::all_of(params.begin(), params.end(), [](char c) { return static_cast<unsigned char>(c) < 0x80; }));  // ASCII JSON
     CHECK(nlohmann::json::parse(params) == spec.params);
     for (const char* hook : {"--frames", "--warp", "--disable-unavailable", "--source-hash", "--crash-after", "--crash-on-exit", "--stall", "--scenes-dir",
-                             "--scene-cuts-id"})
+                             "--scene-cuts-id", "--source-format"})
         CHECK_FALSE(Has(a, hook));
 
     spec.frames = 12;
@@ -86,7 +86,9 @@ TEST_CASE("FgProcessArgs builds the child command line: pass dirs, parameters as
     spec.verbose = true;
     spec.scenesDir = spec.passesRoot / "scenes";  // PR-13: the list the runner planned with, by its id
     spec.sceneCutsId = "cuts:0123";
+    spec.sourceFormat = "yuv420p10+r90+c.pq.sdr1";  // TASK-0082 (D24): the label the runner stamps color_fg with
     a = FgProcessArgs(spec);
+    CHECK(After(a, "--source-format") == "yuv420p10+r90+c.pq.sdr1");
     CHECK(After(a, "--scenes-dir") == U8(spec.scenesDir));
     CHECK(After(a, "--scene-cuts-id") == "cuts:0123");
     CHECK(After(a, "--frames") == "12");

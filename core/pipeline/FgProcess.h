@@ -27,6 +27,9 @@ struct FgProcessSpec {
     // PR-13: the scene list the runner planned with (none: empty) - the child refuses another one before its first frame
     std::filesystem::path scenesDir;
     std::string sceneCutsId;
+    // TASK-0082 (D24): the source format label the runner stamps color_fg with (StampPass) - the child, which reads the frames' colour by
+    // its own first look, refuses a colour token of it that its reading does not give
+    std::string sourceFormat;
     nlohmann::json params = nlohmann::json::object();  // the stage's parameters, as RunFg applies them in-process
     std::string format = "exr";
     std::string sourceHash;  // "sha256:..." of the source: the child does not hash the video again

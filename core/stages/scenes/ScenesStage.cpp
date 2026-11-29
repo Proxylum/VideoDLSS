@@ -32,7 +32,10 @@ void LogCuts(const SceneList& l, const std::vector<float>& scores) {
 
 ScenesRunResult AnalyseScenes(VideoDecoder& decoder, const ScenesStageOptions& o, int64_t maxFrames, const std::function<void(int64_t)>& progress) {
     const auto& info = decoder.Info();
-    SceneCutDetector det(ResolveColor(info).Guide());
+    // the guide colour: an HDR source judged on its SDR picture (Guide() carries the conversion, MakeLumaThumb applies its grey table); the
+    // label is the caller's (o.sourceFormat: the CLI's and process's, with the guide token)
+    const ColorPlan plan = ResolveColor(info);
+    SceneCutDetector det(plan.Guide());
     SceneScores s;
     CpuFrame frame;
     bool reachedEnd = false;
@@ -42,6 +45,7 @@ ScenesRunResult AnalyseScenes(VideoDecoder& decoder, const ScenesStageOptions& o
             reachedEnd = true;
             break;
         }
+        RequireOneColourClass(decoder, plan, "scenes");  // TC-2: a frame of another class is not judged with this plan's colour
         s.scores.push_back(static_cast<float>(det.Score(frame)));
         if (progress) progress(static_cast<int64_t>(s.scores.size()));
     }

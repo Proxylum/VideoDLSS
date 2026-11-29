@@ -346,29 +346,85 @@ for H.264 / HEVC / ProRes with a hint of HDR or BT.2020 (or a raw `.hevc` / `.h2
 container does not say all three tags - a ProRes frame header always does), and the first packet is read for PQ in Matroska / WebM
 (HDR10+); once per file and modification time in a process.
 
-**HDR sources: passthrough as they are, processing with a later version** (TASK-0079; ICtCp / BT.2020 CL: not processed in later versions either). Processing (any stage, a stage command,
-`export`, the GUI's stage runs and preview) of anything but an SDR source - HDR PQ / HLG, wide gamut, a log curve, the BT.2020 matrix
-under SDR primaries, ICtCp / BT.2020 CL, a file whose layers disagree (SDR frame headers under a PQ `colr`) - is refused before
-anything is hashed, saying what the source is and that `--passthrough` (the GUI's «Обработать · только кодирование», every stage
-off) writes it as it is. Passthrough keeps its effective tags - the matrix BT.2020 kept, an unspecified matrix / primaries of PQ /
-HLG, wide gamut and a log curve written as BT.2020 and a missing transfer of wide gamut as BT.709 (MP4 / MOV write `colr` only with
-all three) - and a PQ / HLG
-source's mastering display, light level and ambient viewing environment where the container has a field (another class's records -
-stale ones under an SDR grade - are noted and not written) (MP4 / MOV: `mdcv`, `clli`, `amve`;
-Matroska: MasteringMetadata, MaxCLL / MaxFALL, no ambient viewing environment); the result check reads them back. Notes in the plan
-(`process --plan`), the result and the GUI's output card say what is lost or assumed: Dolby Vision's RPU, HDR10+, 8 bits of HDR
-(banding), a full range ProRes keeps in no container (FFmpeg's decoder says limited) and a MOV of FFV1 cannot keep (NVENC keeps it
-in its VUI), an encoder outside the table (its result's colour is written as planned, not checked back), a half mastering display MP4 / MOV cannot write, a mastering display or light level outside MP4 / MOV's fields (not written), a
-mastering half or a light level with one value 0 Matroska's readers drop, an ambient viewing environment in Matroska. A Dolby Vision IPT base and RGB HDR are refused in every mode; a source
-whose effective tags (its frames') are HDR PQ / HLG, wide gamut or a log curve into a container without colour tags (AVI, `.m4v`,
-MPEG-TS) is refused before the file is made (with every stage off, before the passes' folder) - SDR frames under HDR codec parameters,
-and ICtCp / BT.2020 CL under SDR primaries, go there as any SDR video. A video whose frames turn another colour class part way (an SDR part
-joined to a PQ one) is warned of in the result with the frame number; frames of another class from the first one (an HDR transfer in
-an SEI under SDR tags) are warned of as read wrong. Not seen: an H.264 HLG part (by its VUI or an alternative transfer SEI) joined to
-SDR of the same primaries and matrix (BT.2020 or BT.709, a curve 1 / 6 / 14 / 15), decoded in software (FFmpeg 7.1.1's frame threads lose
-the SEI: such frames read as the same HLG). The HDR10 records reach the container only: FFmpeg 7.1.1's
-NVENC writes no SEI. `dlssvid info` says it too: `processing:` (`not yet` - with a later version, `not supported` - a matrix, or
-refused in every mode) and `hdr note:` (the HDR10 records go to the container only).
+**HDR sources: processing gives SDR BT.709, passthrough keeps the HDR** (TASK-0079, TASK-0082; ICtCp / BT.2020 CL: not processed in
+later versions either). Processing (any stage, a stage command, `export --dynamic-range sdr`, the GUI's stage runs and preview) reads
+an HDR PQ / HLG source under BT.2020 or BT.709 primaries as SDR BT.709 - the transfer `sdr1`: the light of the codes (HLG through its
+OOTF for a 1000-nit display), the BT.2390 EETF by maxRGB from a 1000-nit master down to SDR white at 203 nits (brighter highlights are
+clipped to white: the plan warns of a PQ source mastered above 1000 nits or with MaxCLL above 1000; HLG peaks at 1000), the gamut step
+G1 from BT.2020 to BT.709 (BT.709 primaries skip it) and the inverse BT.1886. G1 keeps the intensity and the hue of ICtCp and
+compresses only the chroma, above 0.8 of the BT.709 boundary, with knots on the edges of the BT.709 cube, so that pure blues and
+bright yellows of BT.709 keep their chroma (the user's choice); its price is that colours outside BT.709 next to those edges change
+steeply with the hue (the cube's geometry, not a jump). The frames are converted on the CPU by an AVX2 row kernel (its cost:
+`docs/benchmarks.md`, «Перевод HDR→SDR на CPU»). The result is SDR BT.709, tagged bt709 - matrix, primaries and transfer - with the
+source's range and no HDR records; into a container without colour tags (AVI, `.m4v`, MPEG-TS) it is written with a warning that
+players take the matrix by the frame height (not with NVENC, whose stream says it). A wide gamut or log source - the BT.2020 matrix
+under SDR primaries too - is processed as its codes under its own tags (the matrix by its tag, no conversion of gamut or curve), and
+its result keeps those tags; into a container without colour tags it is refused before any stage. The guides read the same picture:
+depth and the scene cuts see the SDR one, flow's OFA takes host frames as ABGR8 in it (no NVDEC frames for a source off the SDR path);
+NR applies no input transfer (pq, hlg, linear) to frames that are SDR from HDR already (its manifest and the settings note say what
+was asked). Notes in the plan (`process --plan`), the result and the GUI's output card say what processing gives (`convert.to_sdr`:
+«Результат — SDR BT.709 из HDR PQ …»), a PQ source above 1000 nits, 12 bits or more (the EXR half passes keep about 11), a full range
+kept, and - with stages on but no colour pass (guides only, or the colour stages skipped at run time) - that the source is written as
+it is, with its HDR or its colour tags. Passes record the reading in `source.format` (`yuv420p10+c.pq.sdr1`, a guide
+`yuv420p10+g.pq.sdr1`; wide gamut `+c.2020`, log `+c.log`), also those of a standalone stage command: a pass of such a source made by
+an earlier version is recomputed, the old one kept as a version (the stage card: «пересчёт: изменилось чтение цвета HDR-источника»); a
+colour pass of another reading is refused by the stage that reads it ("<pass> was made before HDR and wide-gamut sources were read -
+recompute it", or what it holds against what the source reads as); a depth or vectors pass of a stage off labelled with another
+reading is a plan error, an unlabelled one and a scene list of another reading are noted (they may be the user's own). Frames that
+turn another class part way (an SDR part joined to a PQ one) stop the processing of such a source at the first of them ("frame N and
+on are SDR (...), the source is processed as HDR PQ: cut the video at frame N; passthrough (no stages) keeps both parts"); what the
+stage wrote of its passes by then is removed (`process` and the stage commands alike: a later run would adopt a pass cut there), a pass
+the run did not touch stays. The class is checked on frames read from the first one on: `process`, the stage commands, `export` and the
+encode, and `nr --start` up to 48 frames in (it reads them through). A read that seeks to a later frame is not checked - `nr --start`
+further in through the video, and so the GUI's NR preview there without `color_sr`: frames of another class past the seek are read with
+the colour the source reads as, without a stop. Still refused before anything is hashed, saying what the source is and that `--passthrough` (the
+GUI's «Обработать · только кодирование», every stage off) writes it as it is: PQ / HLG under other primaries (P3: with HDR results, a
+later version), a matrix the reading has no Y'CbCr for (ICtCp / BT.2020 CL, YCgCo …), a file whose layers disagree (SDR frame headers
+under a PQ `colr`). The viewport and the thumbnails still show an HDR source's codes without the transfer (the files are not
+affected); the codes of an HDR (PQ, HLG), wide-gamut or log source they now read by the matrix of its tag (BT.2020; before by the
+frame height), as `info` does - where its codes are read (PQ / HLG under any primaries, P3 too, wide gamut, log). A source whose codes
+are not read - a matrix the reading has no Y'CbCr for, a Dolby Vision IPT base, RGB HDR, layers that disagree - is read as before:
+the codec parameters' matrix, else by the frame height; layers that disagree are told by the first frame, which the viewport takes
+from the video's probe (the source's and the result's), while a recent project's thumbnail reads by the codec parameters alone
+for now (SDR frame headers under a PQ `colr`: BT.2020).
+Passthrough keeps its effective tags - the matrix BT.2020 kept, an unspecified matrix / primaries of PQ / HLG, wide gamut and a log
+curve written as BT.2020 and a missing transfer of wide gamut as BT.709 (MP4 / MOV write `colr` only with all three) - and a PQ / HLG
+source's mastering display, light level
+and ambient viewing environment where the container has a field (another class's records - stale ones under an SDR grade - are noted
+and not written) (MP4 / MOV: `mdcv`, `clli`, `amve`; Matroska: MasteringMetadata, MaxCLL / MaxFALL, no ambient viewing environment);
+the result check reads them back. Notes in the plan, the result and the GUI's output card say what passthrough loses or assumes: Dolby
+Vision's RPU, HDR10+, 8 bits of HDR (banding), a full range ProRes keeps in no container (FFmpeg's decoder says limited) and a MOV of
+FFV1 cannot keep (NVENC keeps it in its VUI), an encoder outside the table (its result's colour is written as planned, not checked
+back), a half mastering display MP4 / MOV cannot write, a mastering display or light level outside MP4 / MOV's fields (not written), a
+mastering half or a light level with one value 0 Matroska's readers drop, an ambient viewing environment in Matroska. A Dolby Vision
+IPT base and RGB HDR are refused in every mode; passthrough of a source whose effective tags (its frames') are HDR PQ / HLG, wide
+gamut or a log curve into a container without colour tags (AVI, `.m4v`, MPEG-TS) is refused before the file is made (with every stage
+off, before the passes' folder) - SDR frames under HDR codec parameters, and ICtCp / BT.2020 CL under SDR primaries, go there as any
+SDR video. An SDR video whose frames turn another colour class part way (a PQ part joined to an SDR one) is warned of in the result
+with the frame number; frames of another class from the first one (an HDR transfer in an SEI under SDR tags) are warned of as read
+wrong. Not seen: an H.264 HLG part (by its VUI or an alternative transfer SEI) joined to SDR of the same primaries and matrix (BT.2020
+or BT.709, a curve 1 / 6 / 14 / 15), decoded in software (FFmpeg 7.1.1's frame threads lose the SEI: such frames read as the same
+HLG). The HDR10 records reach the container only: FFmpeg 7.1.1's NVENC writes no SEI. `dlssvid info` says it too: `processing:` (SDR
+BT.709 from HDR, or the codes as they are under the source's tags; `not yet` - another gamut, with a later version; `not supported` -
+a matrix, layers that disagree, or refused in every mode), the `video:` line of an HDR, wide-gamut or log source names the matrix by
+its tag (`bt2020`, before `bt709` / `bt601` by the frame height; a source whose codes are not read - `not supported` - as before),
+and `hdr note:` (the HDR10 records go to the container only).
+
+**`export` and `compare` of an HDR source** (TASK-0082). `export` of a video writes an HDR source's PQ / HLG codes as they are by
+default (the manifest's `colorspace` `pq` / `hlg` with its `primaries`, P3 too; wide gamut and log as their codes under their tags),
+SDR BT.709 from HDR with `--dynamic-range sdr` or the comfyui preset, which takes SDR; `--dynamic-range hdr` insists on the codes and
+is refused for an SDR, wide-gamut or log source (and with comfyui), `sdr` and comfyui where there is no transfer (other primaries,
+wide gamut, log); a source whose processing stops (a matrix, layers that disagree) is refused in every mode.
+`stage_params.dynamic_range` records the mode (not for an SDR source, whose manifest stays as it was); `--matrix bt2020` is taken. A
+pass folder is exported as it is: a folder of pq / hlg codes is refused for SDR with the hint `export --input <video> --preset
+comfyui` (under other primaries, P3, with the note that their SDR comes with HDR results). `compare` measures a video in its codes, so an HDR video and its exported codes agree; sides of different domains (an HDR
+video against an SDR result) are warned of - PSNR then measures the difference of the domains -, a side of pq / hlg codes adds a line
+that Y weighs them by BT.709, and `--json` names both domains (not for two sides of the SDR path - an SDR video or a pass without
+`primaries` -, which keep the old warning and JSON; a pass of SDR BT.709 from HDR, `srgb` / `bt709`, is not one). A video whose codes
+are not read (`not supported`: a matrix the reading has no Y'CbCr for, a Dolby Vision IPT base, RGB HDR, layers that disagree) is a
+side of the SDR path as well: it is measured by the SDR reading as before, and against another side of the SDR path the warning and
+JSON stay the old ones; against pq / hlg, wide-gamut or log codes or a pass `srgb` / `bt709` the JSON names the domains (this video's:
+`srgb` without primaries), a domain that differs is warned of, and pq / hlg codes add the line of weights.
 
 Paths may contain any letters: `dlssvid` and `dlssvid-gui` run with UTF-8 as their code page. The CLI prints UTF-8,
 so in a console with the OEM code page (866 on Russian Windows) Cyrillic in its output reads wrong; `chcp 65001` first.
@@ -376,6 +432,8 @@ so in a console with the OEM code page (866 on Russian Windows) Cyrillic in its 
 ```bat
 dlssvid export  -i input.mp4 -o passes\color --range 0-299            :: color_source as EXR half + manifest.json
 dlssvid export  -i input.mp4 -o passes\comfy --preset comfyui           :: PNG16 (colour) / NPZ (depth, mv)
+dlssvid export  -i hdr.mp4 -o passes\codes                              :: an HDR video's PQ / HLG codes as they are (colorspace pq, primaries bt2020)
+dlssvid export  -i hdr.mp4 -o passes\sdr --dynamic-range sdr            :: SDR BT.709 from HDR, as the stages read it (the comfyui preset takes this)
 dlssvid export  --from-dir passes\depth_raw -o passes\depth_npz --format npz
 dlssvid export  -i input.mp4 -o passes\nuke --preset nuke --depth-dir passes\depth_raw --mv-dir passes\mv_raw
 dlssvid import  -i passes\depth_raw --expect-size 1920x1080 --expect-frames 300
@@ -439,6 +497,7 @@ dlssvid upscale -i input.mp4 -o passes --scale 2                                
 dlssvid upscale -i input.mp4 -o passes --backend nis --no-scaling                      :: x1: NVSharpen (dlss: DLAA); not a compression-artifact filter
 dlssvid upscale -i input.mp4 -o passes --backend dlss --video sr.mp4 --codec hevc_nvenc  :: plus a preview video (no audio)
 dlssvid compare --ref reference.mp4 --test passes\color_sr --json ab.json              :: PSNR Y/RGB, SSIM, MAE (mean |difference|) per frame
+dlssvid compare --ref hdr.mp4 --test passes\codes                                     :: an HDR video is measured in its codes: against its exported codes, not its SDR (that warns)
 dlssvid compare --ref tone0\color_nr --test base\color_nr --edit-from passes\color_sr --bands 4,8,16  :: where an NR edit lies: low-band share, PSNR of its low / high part (E10)
 dlssvid compare --ref base\color_nr --test base\color_nr --offset 1 --warp-mv target\mv_dlss          :: one frame against the previous one warped by these vectors (of the frames' size): how well the output follows the motion (E3)
 ```
@@ -492,7 +551,8 @@ The whole pipeline (stage 8): stages run one after another over the pass cache, 
 colour pass is encoded with the audio copied from the source. A colour stage switched off (an unticked card, a stage
 `--stages` leaves out) is out of the result: its `color_sr` / `color_nr` / `color_fg` stays on disk but is neither read by
 the stages below nor encoded, and counts again when the stage is on; depth, vectors and the scene list of a stage off are
-still read as they are (external passes). Stage parameters are the project's JSON keys. A pass is
+still read as they are (external passes; of an HDR, wide-gamut or log source a depth or vectors pass labelled with another colour
+reading is a plan error, an unlabelled one and a scene list of another reading are noted - «HDR sources» above). Stage parameters are the project's JSON keys. A pass is
 reused only when its fingerprint matches (stage 9: source hash, canonical parameters, the fingerprints of the passes it
 read, the tool — app version, backend, model, NVIDIA DLL hash); a changed parameter recomputes that stage and the ones
 below it, the replaced folder is kept as a version in `<pass>.v/` and comes back without recomputing when the
@@ -569,7 +629,8 @@ every stage converts it to RGBA16F without a stop at 8 bits; `dlssvid info` prin
 result's bit depth and chroma are «auto» unless `--bit-depth 8|10|12` / `--chroma 420|422|444` (or the encoder card of
 the GUI, stored in the project) say otherwise: auto takes the source's bit depth within what the codec does and 4:2:0
 for the NVENC codecs, 4:2:2 for ProRes (4:4:4 when the source is), the source's own subsampling for FFV1. The stream is
-tagged with the matrix and range used (BT.709 / BT.601, limited / full) and the source's primaries and transfer; HEVC in
+tagged with the matrix and range used (BT.709 / BT.601, limited / full) and the source's primaries and transfer (SDR BT.709 from HDR:
+bt709 throughout with the source's range; wide gamut and log: the source's own tags); HEVC in
 MP4 / MOV gets the `hvc1` sample entry. A phone video stored landscape with a display matrix (or the old `rotate` tag) is
 processed as players show it: the decoder turns the frames (a 4:2:2 stream turned by 90 deg, or a subsampled one with an odd
 side reversed, decodes as 4:4:4 of the same bit depth; the result's «auto» chroma stays the stream's), every stage and the
@@ -582,7 +643,7 @@ PAL 64:45, HDV 1440x1080 at 4:3) is processed on its stored samples and shown st
 target and the 4K cap are of the frame as shown (`--target 1920x1080` gives 1920x1080 as shown), the result of `process` is
 stretched to square pixels when it is encoded (DVD x2: 1706x960; fit into 3840x2160 when the stretch would go beyond),
 passthrough (and a `process` run with upscale, NR and frame generation all off) keeps the stored grid (not resampled) and
-writes its pixel aspect; a pixel aspect that moves no pixel of the frame (14400:14399 of 1694x720) is taken as square; `dlssvid info` prints a `pixels:` line. HDR (PQ / HLG) sources are recognised (`dlssvid info`, the source card) and passed through as they are; their processing comes with a later version. The NVIDIA
+writes its pixel aspect; a pixel aspect that moves no pixel of the frame (14400:14399 of 1694x720) is taken as square; `dlssvid info` prints a `pixels:` line. HDR (PQ / HLG) sources are recognised (`dlssvid info`, the source card), processed into SDR BT.709 and passed through as they are («HDR sources» above). The NVIDIA
 passes keep the 10-bit gradations too: a shallow 10-bit ramp comes out of DLSS SR, NR and Frame Generation with one-code
 steps, no 8-bit staircase (measured, `docs/benchmarks.md`; the `[precision]` tests watch it).
 
@@ -647,7 +708,8 @@ the automatic skin mask, the skin structure (enabled with the mask; «отдел
 (PR-8: «Загрузить…» one image - PNG, TIFF or EXR - over the edit: R its share, G / B its low / high frequencies, grey weakens it
 v times; «Показать» puts it on the viewport, «Убрать» moves it into the history; while it is loaded the automatic mask is off) and the
 strength on skin (shown when the plan has face / skin masks), and under «Ещё настройки» the flicker
-filter's threshold (with the filter on), the guides, the tonemap / input transfer / exposure in EV and the model
+filter's threshold (with the filter on), the guides, the tonemap / input transfer (not applied to an HDR video: its frames come
+as SDR BT.709 already) / exposure in EV and the model
 resolution with the transfer strength and the ratio limit (at a resolution ≠ 1). A changed value whose row its
 condition hides is named on «Ещё настройки» as «не действует». The look follows the mockups of `docs/ux-guidelines.md`
 (`app/Theme`: dark palette, control sizes and paddings, the accent for the one primary action).
@@ -686,7 +748,7 @@ or EXR.
 ```
 core/       gpu/ (D3D12, CUDA interop, frame cache) · io/ (decode, encode) · pipeline/ (IStage, Pipeline)
             passes/ (PassImage, Manifest, PassSequence, formats/: EXR, PNG, TIFF, NPZ, raw)
-            convert/ (depth raw ↔ reverse-Z, mv forward ↔ backward, YUV → RGB)
+            convert/ (depth raw ↔ reverse-Z, mv forward ↔ backward, YUV → RGB; ColorPlan — how a source's colour is read, HdrTransfer / HdrGamut — HDR → SDR BT.709)
             ml/ (TrtLoader: runtime-loaded TensorRT, TrtEngine, ModelRegistry) · util/ (Subprocess, Sha256, Half)
             stages/passthrough · stages/depth (IDepthEstimator, DA3/VDA via TensorRT, worker client, pre/post-processing, DepthStage)
             stages/flow (IFlowEstimator, OfaFlowEstimator via nvofapi, TrtFlowEstimator for SEA-RAFT, FlowStage) · convert/Warp (warp-PSNR, warped TAE)

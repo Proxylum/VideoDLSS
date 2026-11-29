@@ -41,6 +41,13 @@ struct FgStageOptions {
     bool disableWhenUnavailable = false;
     int64_t crashAfter = -1;             // development: terminate the process after N real frames (isolation test)
     ColorInfo color;
+    // TASK-0082 (HDR step TC-2): the rest of the source's reading (RunFg: ApplyStageColour; the defaults are the SDR path's) - the colour
+    // the colour pass must hold (Init refuses another) and color_fg holds, how the preview is encoded and tagged (none: by `color`,
+    // untagged), the label with the colour token (empty: none written; `process` stamps its own)
+    PassColour passColour;
+    std::optional<ColorInfo> videoColor;
+    ColorTags videoTags;
+    std::string sourceFormat;
     Rational fps;
     PixelAspect sar;                     // TASK-0073: the colour's pixels (RunFg: the source's) - DLSS-G's camera, the preview video
     std::string sourceFile, sourceHash;
@@ -111,7 +118,8 @@ struct FgRunResult {
     nlohmann::json backend, diagnostics;
 };
 // `onWritten`: called with the result once color_fg is complete on disk, before the backend is released (NGX unload is
-// where a driver fault ends a process most often - the fg process reports its result there, audit fg-2).
+// where a driver fault ends a process most often - the fg process reports its result there, audit fg-2). A frame of another colour
+// class than the plan's stops it (ColourClassChanged) with what it wrote of color_fg removed (WithoutClassChangeDebris, stages/StageColour.h).
 FgRunResult RunFg(VideoDecoder& decoder, D3D12Device& device, FgStageOptions options, int64_t maxFrames = -1, const std::function<void(int64_t)>& progress = {},
       const nlohmann::json& params = nlohmann::json::object(), const std::function<void(const FgRunResult&)>& onWritten = {});
 

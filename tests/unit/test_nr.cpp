@@ -18,6 +18,8 @@
 #include "GpuTextures.h"
 #include "frozen/NrComposePr7Dispatch.h"
 #include "gpu/D3D12Device.h"
+#include "passes/Manifest.h"
+#include "pipeline/SettingsNote.h"
 #include "stages/nr/INrBackend.h"
 #include "stages/nr/NrCompose.h"
 #include "stages/nr/NrLowpass.h"
@@ -1000,6 +1002,59 @@ TEST_CASE("NrBypassParams and the A/B switches at intensity 0", "[nr][unit]") {
     CHECK(NrAbProblems(o).empty());
     o.createWithMv = true;  // switches of the model's guides: the model is not called at 0
     CHECK_FALSE(NrAbProblems(o).empty());
+}
+
+// TASK-0082 (HDR step TC-2, tc-plan U21): the colour NR gets from a PQ / HLG source is SDR BT.709 already (ColorPlan::FromHdr) - the
+// input curve asked is not applied to it a second time; the curve and the exposure act as on SDR. color_nr says what was applied and
+// what was asked, the settings note names both. An SDR source keeps the record of before (I29 holds it through a run).
+TEST_CASE("NR on a frame from HDR applies no input curve and says so", "[nr][unit][hdr]") {
+    NrStageOptions o;
+    o.tonemap.curve = "reinhard";
+    o.tonemap.inputTransfer = "pq";
+    o.tonemap.exposureEv = 0.5f;
+    // an SDR source: what was asked
+    TonemapOptions t = NrTonemapOf(o);
+    CHECK(t.curve == "reinhard");
+    CHECK(t.inputTransfer == "pq");
+    CHECK(t.exposureEv == 0.5f);
+    CHECK(NrTonemapRecord(o).dump() == R"({"curve":"reinhard","exposure_ev":0.5,"input_transfer":"pq"})");
+    // SDR from HDR: no input curve, the rest as asked; the record says both
+    o.fromHdr = true;
+    t = NrTonemapOf(o);
+    CHECK(t.curve == "reinhard");
+    CHECK(t.inputTransfer == "srgb");
+    CHECK(t.exposureEv == 0.5f);
+    CHECK(NrTonemapRecord(o).dump() ==
+          R"({"curve":"reinhard","exposure_ev":0.5,"input_transfer":"srgb","input_transfer_asked":"pq","input_transfer_note":"not applied: HDR source"})");
+    // the 203-nit grey of a PQ source comes as V' 0.9039: the identity tone mapping keeps it, the PQ curve would have bent it
+    o.tonemap.curve = "passthrough";
+    o.tonemap.exposureEv = 0.f;
+    CHECK(TonemapReference(0.9039f, NrTonemapOf(o)) == Approx(0.9039f).margin(1e-6));
+    NrStageOptions sdr = o;
+    sdr.fromHdr = false;
+    CHECK(std::abs(TonemapReference(0.9039f, NrTonemapOf(sdr)) - 0.9039f) > 0.05f);
+    for (const char* asked : {"hlg", "linear"}) {
+        o.tonemap.inputTransfer = asked;
+        INFO(asked);
+        CHECK(NrTonemapOf(o).inputTransfer == "srgb");
+        CHECK(NrTonemapRecord(o)["input_transfer_asked"] == asked);
+    }
+    // srgb asked: nothing left unapplied, nothing said
+    o.tonemap.inputTransfer = "srgb";
+    CHECK(NrTonemapRecord(o).dump() == R"({"curve":"passthrough","exposure_ev":0.0,"input_transfer":"srgb"})");
+
+    // the settings note of a color_nr made so
+    o.tonemap.inputTransfer = "pq";
+    const auto root = Dir("u21_note");
+    Manifest m = Manifest::ForPass(PassKind::ColorNr, 64, 48, FileFormat::Exr);
+    m.stageParams = {{"backend", "stub"}, {"bypass", true}, {"tonemap", NrTonemapRecord(o)}};
+    m.Save(root / "color_nr");
+    CHECK(BuildSettingsNote(root, "color_nr") ==
+          std::string("VideoDLSS ") + DLSSVID_VERSION + " | nr: stub (no model) intensity=0 input_transfer=srgb (pq not applied: HDR source)");
+    sdr.tonemap.inputTransfer = "pq";
+    m.stageParams["tonemap"] = NrTonemapRecord(sdr);
+    m.Save(root / "color_nr");
+    CHECK(BuildSettingsNote(root, "color_nr") == std::string("VideoDLSS ") + DLSSVID_VERSION + " | nr: stub (no model) intensity=0 input_transfer=pq");
 }
 
 // TASK-0048 (spec §2e, E3): DLSSNR.MVecScale - "unit" passes mv_dlss pixels of its own resolution as they are (the sub-rect

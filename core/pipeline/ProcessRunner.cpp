@@ -20,6 +20,7 @@
 #include "pipeline/ControlMask.h"
 #include "pipeline/Estimates.h"
 #include "pipeline/FgProcess.h"
+#include "pipeline/PassDebris.h"
 #include "pipeline/PassFingerprint.h"
 #include "pipeline/PassVersions.h"
 #include "pipeline/Pipeline.h"
@@ -187,7 +188,11 @@ std::string MadeFromStoredRu(DisplayOrientation o) {
 struct RunContext {
     std::filesystem::path root;
     std::string sourceHash;
-    std::string sourceFormat;  // the layout the source decodes into (SourceFormatLabel: "yuv420p", "yuv420p+r90"): part of the fingerprints
+    // the layout the source decodes into (SourceFormatLabel: "yuv420p", "yuv420p+r90"): part of the fingerprints. TASK-0082 (TC-2): with the
+    // colour token of the stage's role - the colour stages' (upscale, nr, fg: "yuv420p10+c.pq.sdr1") and the guides' (scenes, depth,
+    // flow: "+g.pq.sdr1"; StageReadsGuideColour); an SDR source's two are the same, without a token. No label without a role
+    std::string colourLabel, guideLabel;
+    bool legacy = true;   // TC-2: the source is on the SDR (legacy) path (ColorPlan::legacy) - the colour of a stage off's inputs is checked off it only
     int64_t needed = -1;  // source frames the run covers (-1: unknown)
     uint32_t sourceWidth = 0, sourceHeight = 0;  // as shown; the model input of depth follows from them (VRAM advice)
     uint32_t codedWidth = 0, codedHeight = 0;    // as stored (TASK-0072: a phone video kept landscape, shown turned)
@@ -517,6 +522,47 @@ nlohmann::json NrMasksDiffer(const Manifest& m, const std::map<std::string, std:
     return differ;
 }
 
+// TASK-0082 (TC-2, tc-plan §4.3, question 4 (a)): the guides and the scene list a stage reads but this plan does not remake (their stage
+// off; a stage on remakes or labels its own), off the SDR path - made before the source's colour was read, they are of another picture
+// than the stages read now (a PQ source's depth made from its codes, not from the SDR picture). A guide labelled without the guide token
+// (made by `process` before TC-2) is refused: its stage remakes it. One without a label (an earlier standalone command's, imported) is
+// noted, as is a scene list of another reading - not refused (D27): the user's own passes. Nothing for an SDR source (its labels hold no
+// token).
+void CheckInputsColour(const RunContext& ctx, const std::string& name, const nlohmann::json& p, const PlanState& state, StageDecision& d) {
+    if (ctx.legacy) return;
+    const std::string want = ColourOfSourceFormat(ctx.guideLabel);
+    const bool hdr = want.find(std::string(".") + kHdrToSdrToken) != std::string::npos;  // g.pq.sdr1, g.hlg.sdr1: SDR from HDR
+    auto note = [&](std::string key, std::string text) { d.notes.push_back(PlanNote{std::move(key), "note", "convert", std::move(text)}); };
+    for (const auto& [input, id] : d.inputs) {
+        if (state.ran.count(input)) continue;  // remade by this plan: labelled with this reading
+        Manifest m;
+        try {
+            m = Manifest::Load(ctx.root / input);
+        } catch (const std::exception&) {
+            continue;  // unreadable: the stage that reads it says so
+        }
+        if (input == kScenesPass) {
+            if (ColourOfSourceFormat(m.sourceFormat) != want)
+                note("convert.scenes_before", "the scene list was found on " + (m.sourceFormat.empty() ? std::string("a source read by an earlier version") : "the source read as " + m.sourceFormat) +
+                                                  ", not on the picture the stages read now (" + ctx.guideLabel + "): switch the stage scenes on to find its cuts again");
+            continue;
+        }
+        if (input.rfind("depth_", 0) != 0 && input.rfind("mv_", 0) != 0) continue;  // colour passes: their stage is on; the masks: the user's
+        // fg lists the guides whatever its backend (its fingerprints keep them); only DLSS-G reads them (UsesGuides)
+        if (name == "fg" && Get<std::string>(p, "backend", "dlssg") != "dlssg") continue;
+        if (m.sourceFormat.empty()) {  // the text starts with the pass: the GUI names it from there (ColourText's PlanNoteText)
+            note("convert.guide_unlabelled", input + " carries no label of the source's colour (an earlier version's or imported): if it was made from this source, "
+                                             "switch the stage " + StageForPass(input) + " on to remake it from the picture the stages read now");
+            continue;
+        }
+        if (ColourOfSourceFormat(m.sourceFormat) == want || !d.error.empty()) continue;
+        d.error = "Пасс " + input + StageRu(input) +
+                  (ColourOfSourceFormat(m.sourceFormat).empty() ? std::string(" сделан до учёта цвета ") + (hdr ? "HDR-источника" : "источника")
+                                                                 : std::string(" сделан при другом чтении цвета источника")) +
+                  ": включите эту стадию или удалите пасс";
+    }
+}
+
 StageDecision DecideStage(const RunContext& ctx, const ProcessStage& stage, const PlanState& state) {
     const std::string& name = stage.name;
     const nlohmann::json p = EffectiveStageParams(name, stage.params);  // schema defaults filled in: the run's real parameters
@@ -551,6 +597,7 @@ StageDecision DecideStage(const RunContext& ctx, const ProcessStage& stage, cons
             } catch (const std::exception&) {
             }
         }
+    CheckInputsColour(ctx, name, p, state, d);  // TC-2: and made from this source's colour, turned or not
     std::vector<std::string> inputsStale;  // inputs rerun in this plan because they were stale (PlanState::staleRan)
     for (const auto& [input, inputFp] : d.inputs)
         if (state.staleRan.count(input)) inputsStale.push_back(input);
@@ -595,13 +642,15 @@ StageDecision DecideStage(const RunContext& ctx, const ProcessStage& stage, cons
             }
     const bool fgSar = name == "fg" && !fgAspect.Square() && Get<std::string>(p, "backend", "dlssg") == "dlssg";
     if (fgSar) stageTool.app += "+fg.sar";
-    const PassFingerprint fp = ComputeFingerprint(name, ctx.sourceHash, p, d.inputs, stageTool, ctx.sourceFormat);
+    // TASK-0082 (TC-2): the label of the stage's role - a guide reads an HDR source otherwise than a colour stage (g. / c. token)
+    const std::string& label = StageReadsGuideColour(name) ? ctx.guideLabel : ctx.colourLabel;
+    const PassFingerprint fp = ComputeFingerprint(name, ctx.sourceHash, p, d.inputs, stageTool, label);
     d.fingerprint = fp.value;
-    d.sourceFormat = ctx.sourceFormat;
+    d.sourceFormat = label;
     d.params = fp.params;
     d.tool = fp.tool.ToJson();
     // the layout a pass on disk was made from: manifests from before the field come from the 8-bit 4:2:0 decode
-    const std::string sourceFormatNow = ctx.sourceFormat.empty() ? kLegacySourceFormat : ctx.sourceFormat;
+    const std::string sourceFormatNow = label.empty() ? kLegacySourceFormat : label;
 
     Manifest m;
     bool have = false;
@@ -883,6 +932,7 @@ void StampPass(const std::filesystem::path& dir, const StageDecision& d, const s
 
 struct Prepared {
     VideoStreamInfo info;
+    ColorPlan colour;  // TASK-0082: how the source is read (ResolveColor(info))
     int64_t sourceFrames = -1;
     RunContext ctx;
     std::map<std::string, ProcessStage> wanted;
@@ -910,12 +960,23 @@ Prepared Prepare(const ProcessOptions& options) {
             Throw("process: unknown stage '" + s.name + "' " + PipelineStageNamesText());
         if (s.enabled) r.wanted[s.name] = s;
     }
-    // TASK-0079: a source this version cannot process (HDR, wide gamut, ICtCp ...) - or with no stage on, pass through (an IPT base,
-    // RGB HDR; a non-SDR source into a container without colour tags) - is refused before the hash and the stages, with what still works
-    if (r.wanted.empty() && options.encode && !options.output.empty())
-        (void)PlanPassthroughColour(r.info, options.codec, options.outputFormat, options.output, "process: " + options.input.string());
-    else
-        RequireColour(ResolveColor(r.info), r.wanted.empty() ? ColourUse::Passthrough : ColourUse::Process, "process: " + options.input.string());
+    // TASK-0079: a source this version cannot process (ICtCp, another gamut, layers that disagree ...) - or with no stage on, pass through
+    // (an IPT base, RGB HDR; a non-SDR source into a container without colour tags) - is refused before the hash and the stages, with what
+    // still works. TASK-0082 (TC-2): with no colour stage on the result is the source passed through - its container is checked whatever
+    // guides run (D11; only when a result is written: an upstream run of the GUI's preview writes none); with one on, the processed result's
+    // (wide gamut / log codes into a container without colour tags). The same plan gives the labels of the two roles (below)
+    r.colour = ResolveColor(r.info);
+    const ColorPlan& colourPlan = r.colour;
+    const std::string where = "process: " + options.input.string();
+    const bool colourStage = std::any_of(std::begin(kColourStages), std::end(kColourStages), [&](const char* s) { return r.wanted.count(s) > 0; });
+    const bool writesResult = options.encode && !options.output.empty();
+    if (!r.wanted.empty()) RequireColour(colourPlan, ColourUse::Process, where);
+    if (!colourStage && writesResult)
+        (void)PlanPassthroughColour(r.info, options.codec, options.outputFormat, options.output, where);
+    else if (r.wanted.empty())
+        RequireColour(colourPlan, ColourUse::Passthrough, where);
+    if (colourStage && writesResult && !colourPlan.legacy) (void)PlanResultColour(r.info, options.codec, options.outputFormat, options.output, where);
+    r.ctx.legacy = colourPlan.legacy;
     for (const char* stage : kColourStages)
         if (!r.wanted.count(stage))
             for (const auto& pass : StageFamilyPasses(stage)) r.ctx.switchedOff.insert(pass);
@@ -947,7 +1008,8 @@ Prepared Prepare(const ProcessOptions& options) {
             Throw("process: --force: unknown stage '" + f + "' " + PipelineStageNamesText());
     r.sourceFile = options.input.filename().string();
     r.ctx.sourceHash = options.sourceHash.rfind("sha256:", 0) == 0 ? options.sourceHash : "sha256:" + Sha256FileCached(options.input);
-    r.ctx.sourceFormat = SourceFormatLabel(r.info.decoded, r.info.orientation);
+    r.ctx.colourLabel = SourceFormatLabel(r.info.decoded, r.info.orientation, colourPlan.ColourToken());
+    r.ctx.guideLabel = SourceFormatLabel(r.info.decoded, r.info.orientation, colourPlan.GuideToken());
     r.ctx.sourceWidth = r.info.width;
     r.ctx.sourceHeight = r.info.height;
     r.ctx.codedWidth = r.info.codedWidth;
@@ -1013,8 +1075,9 @@ std::optional<ScenesSource> ProjectScenes(const RunContext& ctx, StageDecision& 
     }
     // a run: over stored scores when they stand for this source (not when asked to recompute)
     std::optional<ScenesSource> scores;
-    // forced: decoded again - but threshold 0 has nothing to recompute, and writing it without the scores would lose them
-    if (d.kind != "forced" || sc.threshold <= 0.0) scores = FindSceneScores(ctx.root, ctx.sourceHash, ctx.sourceFormat, ctx.needed);
+    // forced: decoded again - but threshold 0 has nothing to recompute, and writing it without the scores would lose them. TC-2: the scores
+    // of the guide colour (a PQ source's SDR picture), found by the guide label
+    if (d.kind != "forced" || sc.threshold <= 0.0) scores = FindSceneScores(ctx.root, ctx.sourceHash, ctx.guideLabel, ctx.needed);
     if (sc.threshold <= 0.0) {  // off: no cut; the scores (when any) are kept for the way back
         sc.known = true;
         sc.off = true;
@@ -1369,6 +1432,17 @@ EncodeReport EncodePassToVideo(const std::filesystem::path& passDir, const std::
     if (MadeFromStoredFrame(m, info.orientation, info.width, info.height, info.codedWidth, info.codedHeight, info.codedSar))
         Throw("process: " + passDir.string() + " was made from the stored frame of a source shown " + info.orientation.Describe() +
               ": the result would not be shown so - enable the stage that makes it or remove the pass");
+    // TASK-0082 (TC-2): the pass holds the colour this source's reading gives - export's codes, a pass made before HDR was read or under
+    // another colour token (PQ read as HLG) would be written as the wrong colour: refused before any file. An SDR source refuses only a
+    // pass of a source that is not SDR (PassColourMismatch)
+    const ColorPlan color = ResolveColor(info);
+    const std::string passName = m.pass.empty() ? passDir.filename().string() : m.pass;
+    if (const std::string why = PassColourMismatch(m, color.ColourPass(), passName); !why.empty()) Throw("process: " + why);
+    if (const std::string made = ColourOfSourceFormat(m.sourceFormat); !m.sourceFormat.empty() && made != color.ColourToken()) {
+        auto token = [](const std::string& t) { return t.empty() ? std::string("no colour token") : t; };
+        Throw("process: " + passName + " was made from another colour reading of the source (" + token(made) + ") than this one (" +
+              token(color.ColourToken()) + ") - recompute it");
+    }
     const OutputFormat of = ResolveOutputFormat(encode.codec, encode.format, SourceLayout(info));  // the stream's chroma, not a turn's 4:4:4
     // TASK-0073: a pass of an anamorphic source is its grid - stretched to square pixels here (Lanczos: the stretched axis, both when fit
     // into the cap), so that every player
@@ -1382,13 +1456,15 @@ EncodeReport EncodePassToVideo(const std::filesystem::path& passDir, const std::
     target.width = rw;
     target.height = rh;
     if (!sar.Square()) Log()->info("encode: the pass {}x{} has pixels {} - stretched to {}x{} square ones", m.width, m.height, sar.Token(), rw, rh);
-    const ColorPlan color = ResolveColor(info);
-    const ColorInfo ci = color.ResultEncode();
+    // the result's colour (an SDR source's as before; SDR BT.709 from HDR tagged 1/1/1 without HDR records; wide / log codes under their
+    // tags) - and, off the SDR path, what is checked back when it is published
+    const ResultColourPlan rc = PlanResultColour(info, encode.codec, encode.format, output, "process: " + source.string());
+    const ColorInfo ci = rc.encode;
     VideoEncoder::Options eo;
     eo.codec = encode.codec;
     eo.frameRate = fps.num > 0 ? fps : Rational{30, 1};
     eo.timeBase = Rational{eo.frameRate.den, eo.frameRate.num};
-    eo.color = color.ResultTags();
+    eo.color = rc.tags;
     eo.metadata = encode.metadata;
     // no `b` given: the bitrate for this output (NVENC's own default is far too low for 4K)
     eo.codecOptions = EffectiveCodecOptions(encode.codec, encode.codecOptions, rw, rh, eo.frameRate.ToDouble());
@@ -1403,6 +1479,7 @@ EncodeReport EncodePassToVideo(const std::filesystem::path& passDir, const std::
     r.format = target;
     r.pixelFormat = encoder.PixelFormatName();
     r.codecOptions = eo.codecOptions;
+    r.expectColor = rc.expect;
     if (decoder.HasAudio()) {
         encoder.AddAudioStreamCopy(decoder.AudioCodecParameters(), decoder.AudioTimeBase());
         decoder.SetAudioPacketSink([&encoder](AVPacket* pkt) { encoder.WriteAudioPacket(pkt); });
@@ -1423,6 +1500,9 @@ EncodeReport EncodePassToVideo(const std::filesystem::path& passDir, const std::
             const int64_t idx = s * mult + k;
             if (!pass.HasFrame(m.firstFrame + idx)) break;
             used = s + 1;
+            // TC-2: a result frame of another colour class than the source is processed as (an SDR stretch of a PQ source) stops the
+            // encode - its colour pass was read with the wrong colour; the frames decoded past the pass for the audio are no result's
+            RequireOneColourClass(decoder, color, "encode");
             const PassImage rgb = pass.ReadFrame(m.firstFrame + idx);
             CpuFrame yuv;
             RgbToYuv(rgb, ci, grid, yuv);
@@ -1442,7 +1522,7 @@ EncodeReport EncodePassToVideo(const std::filesystem::path& passDir, const std::
     encoder.Close();
     r.audio = encoder.AudioPacketsWritten() > 0;  // a source track without packets in the range: MP4 and MOV leave the track out
     r.sourceFrames = s;
-    if (const auto ch = decoder.ClassChange(); ch && ch->index < used) r.classChange = ch;  // TASK-0079
+    if (const auto ch = decoder.ClassChange(); ch && ch->index < used) r.classChange = ch;  // TASK-0079: a legacy source's warning
     r.seconds = Seconds(t0);
     return r;
 }
@@ -1456,6 +1536,29 @@ void AddWarnings(std::vector<std::string>& to, const std::vector<PlanNote>& note
 void AddWarnings(std::vector<std::string>& to, const std::vector<std::string>& texts) {
     for (const std::string& t : texts)
         if (std::find(to.begin(), to.end(), t) == to.end()) to.push_back(t);
+}
+// TASK-0082: notes into a plan's, each once (one guide without a label is read by upscale, nr and fg)
+void AddNotes(std::vector<PlanNote>& to, const std::vector<PlanNote>& notes) {
+    for (const PlanNote& n : notes)
+        if (std::find(to.begin(), to.end(), n) == to.end()) to.push_back(n);
+}
+
+// TASK-0082 (TC-2, D18): stages on and no colour pass (guides only, or fg / nr skipped at run time) - a source off the SDR path is
+// written as it is, an HDR one with its HDR, not as the SDR the colour stages read
+PlanNote AsIsNote(const ColorPlan& plan) {
+    const bool hdr = plan.cls == SourceClass::Pq || plan.cls == SourceClass::Hlg;
+    return PlanNote{"encode.as_is", "note", "encode", std::string("no colour pass: the source is written as it is, with its ") + (hdr ? "HDR" : "colour tags")};
+}
+
+// TASK-0082 (TC-2): a colour pass encoded of a source off the SDR path - what processing did to it (ProcessingNotes: SDR from HDR, the
+// highlights above 1000 nits ...) and what its result's encoding keeps (PlanResultColour); none for an SDR source
+std::vector<PlanNote> ResultNotes(const Prepared& pr, const ProcessOptions& options) {
+    if (pr.colour.legacy) return {};
+    const auto nr = pr.wanted.find("nr");
+    const nlohmann::json nrParams = nr != pr.wanted.end() ? EffectiveStageParams("nr", nr->second.params) : nlohmann::json();
+    std::vector<PlanNote> notes = ProcessingNotes(pr.colour, pr.info.color, nr != pr.wanted.end() ? &nrParams : nullptr);
+    AddNotes(notes, PlanResultColour(pr.info, options.codec, options.outputFormat, options.output, "process: " + options.input.string()).encodeNotes);
+    return notes;
 }
 }  // namespace
 
@@ -1475,7 +1578,7 @@ ProcessPlan PlanProcess(const ProcessOptions& options) {
         return plan;
     }
     const Prepared pr = Prepare(options);
-    plan.warnings = ResolveColor(pr.info).notes;  // TASK-0079: of any class - an SDR base's Dolby Vision is dropped too
+    plan.warnings = pr.colour.notes;  // TASK-0079: of any class - an SDR base's Dolby Vision is dropped too
     plan.passesRoot = pr.ctx.root;
     plan.sourceHash = pr.ctx.sourceHash;
     plan.frames = pr.ctx.needed;
@@ -1502,6 +1605,7 @@ ProcessPlan PlanProcess(const ProcessOptions& options) {
             Advance(state, d);
         }
         (d.action == "run" ? plan.runCount : plan.reuseCount)++;
+        AddNotes(plan.warnings, d.notes);  // TASK-0082: its inputs' notes
         plan.stages.push_back(std::move(d));
     }
     // TASK-0074: a colour pass of a stage off is not the result - also not one of a turned source's stored frame (TASK-0072 refused that)
@@ -1509,6 +1613,9 @@ ProcessPlan PlanProcess(const ProcessOptions& options) {
     if (plan.finalPass.empty() && options.encode) {  // TASK-0079: no colour pass - the source is passed through: what its encoding loses
         const PassthroughColour pc = PlanPassthroughColour(pr.info, options.codec, options.outputFormat, options.output, "process: " + options.input.string());
         plan.warnings.insert(plan.warnings.end(), pc.encodeNotes.begin(), pc.encodeNotes.end());
+        if (!pr.wanted.empty() && !pr.colour.legacy) plan.warnings.push_back(AsIsNote(pr.colour));  // TASK-0082: and not as SDR
+    } else if (options.encode) {  // TASK-0082: the colour pass encoded - what processing did and what the result's encoding keeps
+        AddNotes(plan.warnings, ResultNotes(pr, options));
     }
     return plan;
 }
@@ -1617,7 +1724,7 @@ ProcessResult RunProcess(const ProcessOptions& options) {
 
     // ---- stages over the pass cache ----
     Prepared pr = Prepare(options);
-    AddWarnings(result.warnings, ResolveColor(pr.info).notes);  // TASK-0079: what the source loses (an SDR base's Dolby Vision ...)
+    AddWarnings(result.warnings, pr.colour.notes);  // TASK-0079: what the source loses (an SDR base's Dolby Vision ...)
     D3D12Device device({options.warp, false});
     if (!pr.ctx.vramBytes && !device.IsWarp()) pr.ctx.vramBytes = device.DedicatedVideoMemory();
     const RunContext& ctx = pr.ctx;
@@ -1671,6 +1778,9 @@ ProcessResult RunProcess(const ProcessOptions& options) {
             Log()->warn("process: {}", w);
             result.warnings.push_back(w);
         }
+        for (const PlanNote& n : d.notes)  // TASK-0082: its inputs' notes (a guide read by three stages: said once)
+            if (std::find(result.warnings.begin(), result.warnings.end(), n.text) == result.warnings.end()) Log()->info("process: {}", n.text);
+        AddWarnings(result.warnings, d.notes);
         ProcessStageReport rep;
         rep.name = name;
         rep.decision = d.ToJson();
@@ -1730,7 +1840,7 @@ ProcessResult RunProcess(const ProcessOptions& options) {
                 o.outputDir = root;
                 o.sourceFile = sourceFile;
                 o.sourceHash = sourceHash;
-                o.sourceFormat = ctx.sourceFormat;
+                o.sourceFormat = d.sourceFormat;  // TC-2: the guide label, as StampPass writes it - the stored scores are looked up by it
                 ScenesRunResult r;
                 if (sceneScores) {
                     r = RederiveScenes(sceneScores->manifest, sceneScores->scores, o);
@@ -1829,12 +1939,7 @@ ProcessResult RunProcess(const ProcessOptions& options) {
                 // What is on disk before the run: after a failure, the debris of this run is removed, while a signed version
                 // the run did not touch (an in-place completion that died early) stays current.
                 const std::filesystem::path fgDir = root / "color_fg";
-                std::optional<std::filesystem::file_time_type> manifestBefore;
-                if (Manifest::Exists(fgDir)) {
-                    std::error_code ec;
-                    const auto t = std::filesystem::last_write_time(fgDir / Manifest::kFileName, ec);
-                    if (!ec) manifestBefore = t;
-                }
+                const std::optional<std::filesystem::file_time_type> manifestBefore = ManifestTimeOf(fgDir);
                 std::optional<std::string> failure;
                 nlohmann::json failDetails = nlohmann::json::object();
                 if (!options.fgExecutable.empty()) {
@@ -1850,6 +1955,7 @@ ProcessResult RunProcess(const ProcessOptions& options) {
                         spec.scenesDir = root / kScenesPass;
                         spec.sceneCutsId = sceneInput->second;
                     }
+                    spec.sourceFormat = d.sourceFormat;  // TASK-0082 (D24): the label StampPass gives color_fg - the child checks its colour token
                     spec.params = p;
                     spec.format = Get<std::string>(p, "format", "exr");
                     spec.sourceHash = sourceHash;
@@ -1909,32 +2015,12 @@ ProcessResult RunProcess(const ProcessOptions& options) {
                     }
                 }
                 if (failure) {
-                    // Debris: no manifest (the process died before Finish), a manifest this run wrote (no fingerprint, or
-                    // not the one that was there) - it must not stay the current color_fg nor go to the history.
-                    bool debris = std::filesystem::exists(fgDir);
-                    if (debris && manifestBefore && Manifest::Exists(fgDir)) {
-                        std::error_code ec;
-                        const auto now = std::filesystem::last_write_time(fgDir / Manifest::kFileName, ec);
-                        try {
-                            debris = ec || now != *manifestBefore || Manifest::Load(fgDir).fingerprint.empty();
-                        } catch (const std::exception&) {
-                            debris = true;
-                        }
-                        // a rerun in place (forced, incomplete) rewrites the frames of the signed version: one written
-                        // by this run (possibly cut short by the crash) makes the folder debris as well
-                        for (auto entry = std::filesystem::directory_iterator(fgDir, ec); !debris && !ec && entry != std::filesystem::directory_iterator(); entry.increment(ec)) {
-                            std::error_code tec;
-                            const auto t = std::filesystem::last_write_time(entry->path(), tec);
-                            if (!tec && t > *manifestBefore) debris = true;
-                        }
-                    }
-                    if (debris) {
-                        const uint64_t bytes = DirectoryBytes(fgDir);
-                        std::error_code ec;
-                        std::filesystem::remove_all(fgDir, ec);
-                        if (ec) Log()->warn("process: cannot remove the partial color_fg {}: {}", fgDir.string(), ec.message());
-                        failDetails["partial"] = ec ? "kept" : "removed";
-                        failDetails["removed_bytes"] = ec ? 0 : bytes;
+                    // Debris (IsRunDebris: no manifest - the process died before Finish -, a manifest this run wrote, frames of a
+                    // rerun in place cut short by the crash) must not stay the current color_fg nor go to the history.
+                    if (IsRunDebris(fgDir, manifestBefore)) {
+                        const std::optional<uint64_t> bytes = RemoveRunDebris(fgDir);
+                        failDetails["partial"] = bytes ? "removed" : "kept";
+                        failDetails["removed_bytes"] = bytes ? *bytes : 0;
                     } else if (std::filesystem::exists(fgDir)) {
                         failDetails["partial"] = "kept";  // the previous signed version, untouched by this run
                     }
@@ -2059,6 +2145,11 @@ ProcessResult RunProcess(const ProcessOptions& options) {
     const auto t0 = Clock::now();
     if (result.finalPass.empty()) {
         Log()->warn("process: no colour pass was produced — encoding the source frames unchanged");
+        if (!pr.wanted.empty() && !pr.colour.legacy) {  // TASK-0082: off the SDR path - as it is, not as the SDR the colour stages read
+            const PlanNote asIs = AsIsNote(pr.colour);
+            Log()->warn("process: {}", asIs.text);
+            AddWarnings(result.warnings, std::vector<PlanNote>{asIs});
+        }
         ProcessOptions pt = options;
         pt.passthrough = true;
         pt.progress = nullptr;
@@ -2102,7 +2193,9 @@ ProcessResult RunProcess(const ProcessOptions& options) {
             partial.DiscardIfWritten();  // the encoder is gone with its scope: the file is closed
             throw;
         }
-        PublishResult(partial.Path(), options.output, {r.format.width, r.format.height, r.frames, r.audio});
+        // TASK-0082: off the SDR path the colour written is checked back too (PlanResultColour's expectation)
+        PublishResult(partial.Path(), options.output, {r.format.width, r.format.height, r.frames, r.audio, {}, r.expectColor});
+        AddWarnings(result.warnings, ResultNotes(pr, options));  // TASK-0082: what processing did and what the encoding kept
         if (r.classChange) {  // TASK-0079: a part of the source in another colour, processed as the rest
             Log()->warn("encode: {}", ClassChangeText(*r.classChange));
             AddWarnings(result.warnings, std::vector<std::string>{ClassChangeText(*r.classChange)});

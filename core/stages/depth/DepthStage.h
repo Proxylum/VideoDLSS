@@ -37,9 +37,14 @@ struct DepthStageOptions {
     int stabilizeWindow = 8;          // radius N: frame t is aligned over t-N..t+N, the output is delayed by N frames
     bool fillHoles = true;
     FileFormat format = FileFormat::Exr;
-    ColorInfo color;                  // YUV -> RGB for the estimator input
+    // YUV -> RGB for the estimator input: the plan's Guide() (RunDepth) - an HDR source read as SDR BT.709 from HDR (TC-2), the model
+    // sees the picture it was trained on, not PQ / HLG codes
+    ColorInfo color;
     Rational fps;
     std::string sourceFile, sourceHash;
+    // TASK-0082 (HDR step TC-2): the label of the source with its guide colour token (SourceFormatLabel) for both manifests - empty (an SDR
+    // source): none written. RunDepth fills it; `process` stamps its own over it
+    std::string sourceFormat;
     bool uploadToGpu = true;
     std::filesystem::path mvDir;      // mv_dlss pass folder: TAE with motion compensation (stage 3)
     std::function<void(int64_t frame, double tae)> onFrame;
@@ -107,6 +112,8 @@ struct DepthRunResult {
 };
 class VideoDecoder;
 class D3D12Device;
+// A frame of another colour class than the plan's stops it (ColourClassChanged) with what it wrote of depth_raw / depth_dlss removed
+// (WithoutClassChangeDebris, stages/StageColour.h).
 DepthRunResult RunDepth(VideoDecoder& decoder, D3D12Device& device, DepthStageOptions options, int64_t maxFrames = -1,
                         const std::function<void(int64_t)>& progress = {});
 

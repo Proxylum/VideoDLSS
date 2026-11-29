@@ -3,7 +3,8 @@
 
 Every variant is one `dlssvid nr --start F --frames N --warmup K --params-file <variant>/params.json [A/B flags]` into a pass root of its
 own (<out>/<run>/<experiment>/<variant>/ - never the project's passes root), then `dlssvid compare` against the baseline variant, against
-what the variant read (color_sr, else the video) and against the next frame of the same output. Tables: stdout (this invocation) and
+what the variant read (color_sr, else the video - refused when compare reads it in another domain than NR: a PQ / HLG video without
+color_sr, TASK-0082) and against the next frame of the same output. Tables: stdout (this invocation) and
 <out>/nr_ab.md (every run of results.json); numbers: <out>/results.json. A stored experiment is reused only when its signature is the
 same - the range, the variants' settings and flags, the content of the inputs, the dlssvid binary, for NGX the DLL, GPU and driver; --only
 adds variants to it, --force redoes.
@@ -446,6 +447,37 @@ def read_compare(path: Path, expected: Optional[int] = None) -> dict:
     if "warp_psnr_y_mean" in s:  # compare --warp-mv (E3)
         out.update({"warp_psnr_y": db(s["warp_psnr_y_mean"]), "warp_psnr_y_min": db(s.get("warp_psnr_y_min")), "warp_valid_min": s.get("warp_valid_min")})
     return out
+
+
+def pass_domain(folder: Path) -> dict:
+    """What a pass folder holds, as `dlssvid compare` reads it: an empty colorspace is srgb, no primaries - a pass of the SDR reading."""
+    m = json.loads((Path(folder) / "manifest.json").read_text(encoding="utf-8"))
+    return {"colorspace": m.get("colorspace") or "srgb", "primaries": m.get("primaries") or ""}
+
+
+def same_domain(a: dict, b: dict) -> bool:
+    """SameDomain of cli/UpscaleCommands.cpp: one colorspace, the primaries alike or BT.709 against unsaid (an SDR source says none)."""
+    pa, pb = a.get("primaries") or "", b.get("primaries") or ""
+    return a.get("colorspace") == b.get("colorspace") and (pa == pb or {pa, pb} == {"", "bt709"})
+
+
+def refuse_other_domain(out_json: Path, what: str, nr_pass: Optional[Path] = None):
+    """TASK-0082 (HDR step TC-2): a measurement against the video (no color_sr) that `dlssvid compare` reads in another domain than NR is
+    refused. NR reads a PQ / HLG video as SDR BT.709 from HDR, compare reads the video in its codes (D9): the numbers would measure the
+    difference of the domains, and compare only warns - into its output, which run() drops. Its JSON says it in "domain", written only
+    when a side is not of the legacy SDR reading: an SDR video against itself or an SDR pass has none, nothing is checked (the run as before).
+    The edit compares color_nr with the video (domain.same); the input row the video with itself: the video's domain against what NR
+    wrote in `nr_pass` (the baseline's color_nr)."""
+    d = json.loads(Path(out_json).read_text(encoding="utf-8")).get("domain")
+    if not d:
+        return
+    nr = pass_domain(nr_pass) if nr_pass else d["reference"]
+    if d["same"] and (nr_pass is None or same_domain(d["test"], nr)):
+        return
+    said = lambda x: " / ".join(v for v in (x.get("colorspace"), x.get("primaries")) if v)
+    raise RuntimeError(f"{what}: compare reads the video as {said(d['test'])}, NR wrote {said(nr)} (a PQ / HLG video it reads as SDR BT.709 "
+                       "from HDR) - the numbers would measure the difference of the domains: give a color_sr of NR's reading (--prepare, or "
+                       "--color-dir with an SDR export: dlssvid export -i <clip> --pass color_sr --dynamic-range sdr -o <folder>)")
 
 
 def read_nr(path: Path) -> dict:
@@ -1077,6 +1109,8 @@ def run_experiment(a, cli: Path, inp: Inputs, exp: Experiment, base_params: dict
             entry["vs_base"] = measure(cli, base, vdir / "color_nr", vdir / "cmp_base.json", frames, dry)
         if "edit" in exp.metrics:  # against what this variant read: its own color_sr, the run's, else the video
             entry["edit"] = measure(cli, vdir / "color_nr", own or inp.clip, vdir / "cmp_input.json", frames, dry, offset=frame_index(own, start))
+            if not own and not dry:  # TASK-0082: the video in the domain NR read it in
+                refuse_other_domain(vdir / "cmp_input.json", f"{exp.id}/{v.name}: the edit")
         if "temporal" in exp.metrics and frames > 1:
             entry["temporal"] = measure(cli, vdir / "color_nr", vdir / "color_nr", vdir / "cmp_next.json", frames - 1, dry, offset=1)
         if warp_mv and frames > 1:  # one set of vectors for every variant, at the model's size
@@ -1085,6 +1119,8 @@ def run_experiment(a, cli: Path, inp: Inputs, exp: Experiment, base_params: dict
         own = variant_dirs(inp, next(v for v in exp.variants if v.name == exp.baseline))["color"]
         res["input_temporal"] = measure(cli, own or inp.clip, own or inp.clip, edir / "cmp_input_next.json", frames - 1, dry,
                                         start=frame_index(own, start), offset=1)
+        if not own and not dry:  # TASK-0082: the video in the domain the baseline's NR read it in
+            refuse_other_domain(edir / "cmp_input_next.json", f"{exp.id}: the input row", edir / exp.baseline / "color_nr")
         if warp_mv and own:  # the same pairs of what the model read: at the size of the vectors
             res["input_warp"] = measure_warp(res, cli, own, own, edir / "cmp_input_warp.json", frames - 1, dry, warp_mv, start=frame_index(own, start), offset=1)
     valid = valid_stored(prev, sig, exp.baseline) if prev and sig else set()

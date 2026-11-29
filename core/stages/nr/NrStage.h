@@ -71,6 +71,15 @@ struct NrStageOptions {
     std::string videoCodec = "h264_nvenc";
     bool disableWhenUnavailable = false;
     ColorInfo color;
+    // TASK-0082 (HDR step TC-2): the rest of the source's reading (RunNr: ApplyStageColour; the defaults are the SDR path's) - the colour
+    // color_sr must hold (Init refuses another) and color_nr holds, how the preview is encoded and tagged (none: by `color`, untagged), the
+    // label with the colour token (empty: none written; `process` stamps its own); fromHdr: the colour is SDR from HDR already - the input
+    // curve asked is not applied to it again (NrTonemapOf)
+    PassColour passColour;
+    std::optional<ColorInfo> videoColor;
+    ColorTags videoTags;
+    std::string sourceFormat;
+    bool fromHdr = false;
     Rational fps;
     PixelAspect sar;                    // TASK-0073: the colour's pixels (RunNrFrames: ColourPixelAspect) - the record, the preview video
     std::string sourceFile, sourceHash;
@@ -97,6 +106,13 @@ std::pair<uint32_t, uint32_t> NrWorkSize(uint32_t w, uint32_t h, double modelSca
 nlohmann::json NrAbJson(const NrStageOptions& o);
 // Problems of the switches: an unknown --mv-scale, and switches about the guides together with --no-guides (an A/B measuring nothing).
 std::vector<std::string> NrAbProblems(const NrStageOptions& o);
+// TASK-0082 (HDR step TC-2): the tone mapping NR applies - the options' own, except that a frame of SDR from HDR (fromHdr) is SDR already:
+// the input curve asked (pq, hlg, linear) is not applied to it a second time; the curve and the exposure act as on an SDR source.
+TonemapOptions NrTonemapOf(const NrStageOptions& o);
+// What color_nr records of it (stage_params.tonemap): the curve, the input transfer applied and the exposure - an SDR source's record as
+// before; with an input transfer asked and not applied also input_transfer_asked and input_transfer_note (kNrInputTransferNote).
+nlohmann::json NrTonemapRecord(const NrStageOptions& o);
+inline constexpr const char* kNrInputTransferNote = "not applied: HDR source";
 
 class NrStage final : public IStage {
 public:
@@ -152,6 +168,7 @@ private:
     std::optional<NrDiagnostics> diag_;
     D3D12Device* device_ = nullptr;
     std::unique_ptr<Tonemapper> tonemapper_;
+    TonemapOptions tonemap_;  // NrTonemapOf(options_), taken at Init
     std::unique_ptr<Resampler> resampler_;
     std::unique_ptr<NrCompose> compose_;
     ComPtr<ID3D12Resource> input_, proxy_, work_, output_, prev_, protect_, skin_, control_;
@@ -177,7 +194,11 @@ struct NrRunResult {
     nlohmann::json backend;      // INrBackend::Describe of the first pass
     nlohmann::json diagnostics;  // NrDiagnostics (ngx)
 };
-// Decodes from wherever the decoder stands (the CLI seeks for --start) and runs at most maxFrames frames through the stage.
+// Decodes from wherever the decoder stands (the CLI seeks for --start) and runs at most maxFrames frames through the stage. A frame of
+// another colour class than the plan's stops it (ColourClassChanged) with what it wrote of color_nr removed (WithoutClassChangeDebris,
+// stages/StageColour.h) - on frames read from the first one only (a skip of up to kSequentialSeekFrames reads on as well): after a real
+// seek (--start further in, the GUI's NR preview without color_sr) the decoder does not watch the class, and such frames are read by the
+// plan's colour.
 NrRunResult RunNr(VideoDecoder& decoder, D3D12Device& device, NrStageOptions options, int64_t maxFrames = -1, const std::function<void(int64_t)>& progress = {},
       const nlohmann::json& params = nlohmann::json::object());
 // Frames from..from+count-1 with the colour from options.colorDir by index, the video not decoded (PR-10: dlssvid nr --start with
