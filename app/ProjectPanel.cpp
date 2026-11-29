@@ -167,15 +167,25 @@ ProjectPanel::ProjectPanel(AppModel& model, TaskQueue& tasks, QWidget* parent) :
     og->addWidget(Title(tr("Что получится"), outCard), 0, 0, 1, 2);
     outVideo_ = Value(outCard);
     outVideo_->setObjectName("outVideo");
+    outColour_ = Value(outCard);
+    outColour_->setObjectName("outColour");
     outTime_ = Value(outCard);
     outReused_ = Value(outCard);
     outDisk_ = Value(outCard);
     row = 1;
-    for (auto [name, value] : std::initializer_list<std::pair<QString, QLabel*>>{{tr("Видео"), outVideo_}, {tr("Время"), outTime_}, {tr("Готово"), outReused_}, {tr("Диск"), outDisk_}}) {
-        og->addWidget(Muted(name, outCard), row, 0, Qt::AlignTop);
+    for (auto [name, value] : std::initializer_list<std::pair<QString, QLabel*>>{
+             {tr("Видео"), outVideo_}, {tr("Цвет"), outColour_}, {tr("Время"), outTime_}, {tr("Готово"), outReused_}, {tr("Диск"), outDisk_}}) {
+        QLabel* label = Muted(name, outCard);
+        if (value == outColour_) {
+            outColourName_ = label;
+            label->setObjectName("outColourName");
+        }
+        og->addWidget(label, row, 0, Qt::AlignTop);
         og->addWidget(value, row, 1);
         ++row;
     }
+    outColourName_->setVisible(false);  // TASK-0083: shown off the SDR path only (refresh)
+    outColour_->setVisible(false);
     outError_ = new QLabel(outCard);
     outError_->setWordWrap(true);
     SetRole(outError_, "warn");
@@ -487,6 +497,13 @@ void ProjectPanel::refresh() {
                                         .arg(out.width)
                                         .arg(out.height)
                                   : QString());
+        {  // TASK-0083 (HDR step TC-3): the result's colour - nullopt on the legacy path (the row hidden), the source's class by its probe
+            const std::optional<PlanColour>& colour = model_.plan().colour;
+            const QString text = colour ? ResultColourText(src.color, *colour) : QString();
+            outColour_->setText(text);
+            outColour_->setVisible(!text.isEmpty());
+            outColourName_->setVisible(!text.isEmpty());
+        }
         outTime_->setText(tr("%1 · к запуску %2 из %3 (полный прогон — %4)")
                               .arg(FormatDuration(out.seconds))
                               .arg(out.stagesToRun)
@@ -501,6 +518,9 @@ void ProjectPanel::refresh() {
     } else {
         for (QLabel* l : {outVideo_, outTime_, outReused_, outDisk_}) l->setText("—");
         outVideo_->setToolTip(QString());
+        outColour_->clear();  // TASK-0083: a plan error after PlanProcess may leave plan().colour set - no plan, no colour
+        outColour_->setVisible(false);
+        outColourName_->setVisible(false);
     }
     outError_->setText(model_.planError());
     outError_->setVisible(!model_.planError().isEmpty() && hasSource);
@@ -673,7 +693,17 @@ void ProjectPanel::refreshVersions() {
         } else {
             state = tr("предыдущая");
         }
+        // TASK-0083 (HDR step TC-3): a version of a stage's pass made from another reading of the source's colour (before TC-2, by the
+        // other role) - the current one too: a stage that is off says it nowhere else. A mask, a folder of the user's: no stage, no mark
+        const std::string want = stage.empty() ? std::string() : StageReadsGuideColour(stage) ? model_.guideLabel() : model_.colourLabel();
+        const QString colour = VersionColourText(v.sourceFormat, want);
+        if (!colour.isEmpty()) {
+            state += " · " + colour;
+            if (v.current) tone = "warn";  // «совпадает» never comes with it: a label that differs is source_changed
+        }
         auto* stateLabel = new QLabel(state, versionsRows_);
+        // a marked state wraps: on one line it would widen the grid past the panel's 900 px (the other states keep theirs)
+        if (!colour.isEmpty()) stateLabel->setWordWrap(true);
         SetRole(stateLabel, tone);
         versionsGrid_->addWidget(stateLabel, row, 5);
         auto* actions = new QWidget(versionsRows_);

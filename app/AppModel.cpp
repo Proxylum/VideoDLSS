@@ -25,6 +25,7 @@
 #include "pipeline/PassVersions.h"
 #include "stages/ParamSchema.h"
 #include "stages/PresetLibrary.h"
+#include "stages/StageColour.h"
 #include "stages/fg/IFrameGenerator.h"
 #include "stages/nr/INrBackend.h"
 #include "stages/nr/NrStage.h"
@@ -1082,6 +1083,8 @@ void AppModel::refreshPlan() {
     colourStop_ = colourStopAll_ = ColourStop::None;  // TASK-0079: likewise
     colourStopSaid_ = false;
     colourStopSaidKind_ = ColourStop::None;
+    colourLabel_.clear();  // TASK-0083: likewise
+    guideLabel_.clear();
     planTimer_.stop();
     plan_ = ProcessPlan{};
     planNoForce_.reset();
@@ -1161,6 +1164,9 @@ void AppModel::refreshPlan() {
             const ColorPlan cp = ResolveColor(probe.Info());
             colourStop_ = cp.process;
             colourStopAll_ = cp.all;
+            // TASK-0083 (TC-3): the labels its stages write now (only with a token) - whatever the plan below says
+            colourLabel_ = StageSourceFormat(probe.Info(), cp.ColourToken());
+            guideLabel_ = StageSourceFormat(probe.Info(), cp.GuideToken());
         }
         const ProcessOptions o = planOptions(true);
         plan_ = PlanProcess(o);

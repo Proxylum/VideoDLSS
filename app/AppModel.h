@@ -119,6 +119,11 @@ public:
     ColourStop colourStopAll() const { return colourStopAll_; }
     bool colourStopSaid() const { return colourStopSaid_; }
     ColourStop colourStopSaidKind() const { return colourStopSaidKind_; }  // what the plan error said (NoContainerTags: the output, not the stages)
+    // TASK-0083 (HDR step TC-3): the label (source.format) this reading of the source gives the passes of each role - the colour stages'
+    // (ColourToken) and the guides' (GuideToken; scenes, depth, flow) -, the plan's probe's; "" for an SDR source, a stopped one and
+    // without a probe. The versions panel marks the versions made otherwise (VersionColourText).
+    const std::string& colourLabel() const { return colourLabel_; }
+    const std::string& guideLabel() const { return guideLabel_; }
     // TASK-0079: the plan's notes in Russian (the source's, and passing it through what the output loses; TC-2: what processing does to
     // it): a soft label, no blocker
     QStringList planNotes() const;
@@ -407,6 +412,7 @@ private:
     ColourStop colourStop_ = ColourStop::None, colourStopAll_ = ColourStop::None;  // TASK-0079
     bool colourStopSaid_ = false;
     ColourStop colourStopSaidKind_ = ColourStop::None;
+    std::string colourLabel_, guideLabel_;  // TASK-0083
     bool tasksRunning_ = false, nvdecLetGo_ = false;  // TASK-0076: setTasksRunning, updateNvdecHold
     double retriedAt_ = -1.0;                // TASK-0076: requestFrames tried start failures again at this time ...
     std::vector<std::string> retriedFor_;    // ... for these sources

@@ -43,6 +43,10 @@ struct PassVersionInfo {
     nlohmann::json params = nlohmann::json::object();  // canonical parameters (empty for legacy passes)
     nlohmann::json tool = nlohmann::json::object();
     std::map<std::string, std::string> inputs;
+    // TASK-0083 (HDR step TC-3): the manifest's `source.format` (SourceFormatLabel: the layout, the turn, the colour token of the reading
+    // it was made from); "" when the manifest says none. ToJson writes it as "source_format" only when it holds a colour token, so the
+    // JSON of an SDR project keeps its bytes.
+    std::string sourceFormat;
     nlohmann::json ToJson() const;
 };
 

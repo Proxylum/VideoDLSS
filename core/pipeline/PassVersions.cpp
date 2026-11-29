@@ -37,6 +37,7 @@ PassVersionInfo InfoFor(const std::string& pass, const std::filesystem::path& di
     v.params = m.paramsCanonical;
     v.tool = m.tool;
     v.inputs = m.inputs;
+    v.sourceFormat = m.sourceFormat;
     return v;
 }
 
@@ -120,9 +121,11 @@ void Rename(const std::filesystem::path& from, const std::filesystem::path& to) 
 }  // namespace
 
 nlohmann::json PassVersionInfo::ToJson() const {
-    return {{"pass", pass},       {"version", current ? "current" : id}, {"current", current}, {"dir", dir.string()}, {"fingerprint", fingerprint},
-            {"created", created}, {"frames", frames},                    {"bytes", bytes},     {"params", params},    {"tool", tool},
-            {"inputs", inputs}};
+    nlohmann::json j = {{"pass", pass},       {"version", current ? "current" : id}, {"current", current}, {"dir", dir.string()}, {"fingerprint", fingerprint},
+                        {"created", created}, {"frames", frames},                    {"bytes", bytes},     {"params", params},    {"tool", tool},
+                        {"inputs", inputs}};
+    if (!ColourOfSourceFormat(sourceFormat).empty()) j["source_format"] = sourceFormat;  // TC-3: off the SDR path only
+    return j;
 }
 
 std::filesystem::path PassHistoryDir(const std::filesystem::path& root, const std::string& pass) { return root / (pass + kHistorySuffix); }

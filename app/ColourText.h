@@ -28,5 +28,16 @@ QString PlanNoteText(const SourceColor& colour, const PlanNote& note);
 // чтение цвета HDR-источника» (a PQ / HLG token on either side), «изменилось чтение цвета источника» (wide gamut, log). Empty when the
 // tokens are the same or the layout or the turn differ too (another source; a turn says itself).
 QString ColourReadingChangeText(std::string_view was, std::string_view now);
+// TASK-0083 (HDR step TC-3): the «Цвет» row of «Что получится» - the result's colour off the SDR path (ProcessPlan::colour): «SDR BT.709 из
+// HDR PQ» / «… HDR HLG» (the conversion's details are the convert.to_sdr note's), «коды как есть, под тегами источника» (wide gamut, log),
+// «как есть, с HDR» / «как есть, с его тегами цвета» (no colour pass). The tags are not said: a container without colour tags (AVI) keeps
+// none of them, and its encode.* note says so.
+QString ResultColourText(const SourceColor& colour, const PlanColour& result);
+// TASK-0083 (TC-3): what the versions panel says of a version of a pass a stage writes - its label (`source.format`, `made`) against the
+// label this reading gives the passes of the stage's role (`want`: AppModel::colourLabel / guideLabel, "" for an SDR source and a stopped
+// one): «без метки цвета источника» (no label), «сделан до учёта цвета HDR-источника» (a label without a colour token, PQ / HLG read now -
+// by `want` alone; «… цвета источника» for wide gamut, log), «сделан при другом чтении цвета источника» (another token, another role).
+// Empty when `want` is, when the tokens agree, and when the layout or the turn differ (another source; a turn says itself).
+QString VersionColourText(std::string_view made, std::string_view want);
 
 }  // namespace dlssvid

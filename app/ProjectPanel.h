@@ -26,9 +26,10 @@ class TaskQueue;
 QString HumanStageParams(const std::string& stage, const nlohmann::json& params, QString* tip = nullptr);
 
 // Left dock (ТЗ §6; stage 9, MR D — the project screen of the mockups): the source (file, frame, sound, passes,
-// hash), «Что получится» (the result's size and rate, the time and disk of what the plan runs, one button
-// «Обработать · N стадий»), one StageCard per stage in run order, the encode card, and the pass versions on disk
-// with «Вернуть» / «Сравнить» / «Удалить» / «Очистить старые».
+// hash), «Что получится» (the result's size and rate - TC-3: and its colour off the SDR path -, the time and disk of what
+// the plan runs, one button «Обработать · N стадий»), one StageCard per stage in run order, the encode card, and the pass
+// versions on disk with «Вернуть» / «Сравнить» / «Удалить» / «Очистить старые» (TC-3: a version made from another reading of
+// the source's colour is marked).
 class ProjectPanel : public QWidget {
     Q_OBJECT
 public:
@@ -65,6 +66,8 @@ private:
     QPushButton* changePasses_;
     QLabel* sourceHash_;
     QLabel* outVideo_;
+    QLabel* outColourName_;  // TASK-0083: the «Цвет» row - the result's colour off the SDR path (hidden for an SDR source: plan().colour empty)
+    QLabel* outColour_;
     QLabel* outTime_;
     QLabel* outReused_;
     QLabel* outDisk_;
