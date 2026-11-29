@@ -708,6 +708,84 @@ class Helpers(unittest.TestCase):
             self.assertIsNone(nr_ab.measure_warp(res, "dlssvid", "a", "a", self.root / "c.json", 3, False, Path("mv"), offset=1))
         self.assertEqual(res["warp_error"], "compare: --warp-mv is 8x8")  # one line of the report, no timestamp that changes per run
 
+    @staticmethod
+    def fake_dlssvid(clip: Path, video, nr_wrote: dict, calls: list):
+        """dlssvid nr and compare without dlssvid. nr writes color_nr's manifest (`nr_wrote`: its colour) and its JSON; compare its JSON, with
+        "domain" only when a side is not of the legacy SDR reading (cli/UpscaleCommands.cpp). `video`: what compare reads the clip as -
+        None for an SDR clip; a pass holds its manifest's colour."""
+        def run(cmd, log, dry):
+            cmd = [str(c) for c in cmd]
+            calls.append(subprocess.list2cmdline(cmd))
+            opt = lambda o: cmd[cmd.index(o) + 1]
+            if cmd[1] == "nr":
+                first, n = int(opt("--start")), int(opt("--frames"))
+                folder = Path(opt("-o")) / "color_nr"
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder / "manifest.json").write_text(json.dumps({"pass": "color_nr", "frame_range": {"first": first, "last": first + n - 1}, "frame_count": n,
+                                                                  "width": 8, "height": 8, **nr_wrote}), encoding="utf-8")
+                Path(opt("--json")).write_text(json.dumps({"stats": {"frames_written": n}}), encoding="utf-8")
+                return 1.0
+            def side(p):  # (domain, legacy) as FrameSource reads it
+                if p == str(clip):
+                    return (video or {"colorspace": "srgb", "primaries": ""}), video is None
+                m = json.loads((Path(p) / "manifest.json").read_text(encoding="utf-8"))
+                return {"colorspace": m.get("colorspace") or "srgb", "primaries": m.get("primaries", "")}, not m.get("primaries")
+            (ref, ref_legacy), (test, test_legacy) = side(opt("--ref")), side(opt("--test"))
+            report = {"summary": {"frames": int(opt("--frames")), "psnr_y_mean": 40.0, "psnr_y_min": 39.0, "psnr_rgb_mean": 41.0, "ssim_y_mean": 0.99,
+                                  "mae_rgb_mean": 0.01}}
+            if not (ref_legacy and test_legacy):
+                report["domain"] = {"reference": ref, "test": test, "same": ref == test}
+            Path(opt("--json")).write_text(json.dumps(report), encoding="utf-8")
+            return 1.0
+        return run
+
+    def test_a_video_compare_reads_in_another_domain_is_refused(self):
+        # TASK-0082 (HDR step TC-2, review r6): NR reads a PQ video as SDR BT.709 from HDR, compare reads it in its PQ codes and only warns
+        # into the output run() drops - without color_sr the edit and the input row would measure the difference of the domains
+        clip = Path("clip.mkv")
+        two = nr_ab.Experiment("x", "x", [nr_ab.Variant("a"), nr_ab.Variant("b", params={"intensity": 0.5})], "a", metrics=("edit", "temporal"), frames=3)
+        sdr, pq = {"colorspace": "srgb"}, {"colorspace": "srgb", "primaries": "bt709"}
+
+        def go(exp, video, wrote, inp=None):
+            calls = []
+            with mock.patch.object(nr_ab, "run", self.fake_dlssvid(clip, video, wrote, calls)):
+                res = nr_ab.run_experiment(self.args(start=2, warmup=0), "dlssvid", inp or nr_ab.Inputs(clip), exp, {}, self.root / "out", False)
+            return res, calls
+
+        # an SDR clip: no "domain", every number measured, the same dlssvid calls a dry run prints (nothing added to the run of before)
+        res, calls = go(two, None, sdr)
+        self.assertEqual(set(res["variants"]), {"a", "b"})
+        for v in ("a", "b"):
+            self.assertEqual(res["variants"][v]["edit"]["psnr_y"], 40.0)
+            self.assertEqual(res["variants"][v]["temporal"]["frames"], 2)
+        self.assertEqual(res["input_temporal"]["psnr_y"], 40.0)
+        _dry, lines = self.dry(two, nr_ab.Inputs(clip), start=2, warmup=0)
+        self.assertEqual(calls, [x for x in lines if not x.startswith("#")])
+        # a PQ clip without color_sr: refused at the first edit, before any number is stored
+        with self.assertRaises(RuntimeError) as e:
+            go(two, {"colorspace": "pq", "primaries": "bt2020"}, pq)
+        for s in ("x/a: the edit", "pq / bt2020", "srgb / bt709", "--prepare", "--dynamic-range sdr"):
+            self.assertIn(s, str(e.exception))
+        # the input row alone (no edit): the video against itself is one domain, but not the one the baseline's NR read
+        row = nr_ab.Experiment("y", "y", [nr_ab.Variant("a")], "a", metrics=("temporal",), frames=3)
+        with self.assertRaises(RuntimeError) as e:
+            go(row, {"colorspace": "hlg", "primaries": "bt2020"}, pq)
+        self.assertIn("y: the input row", str(e.exception))
+        self.assertIn("hlg / bt2020", str(e.exception))
+        # with a color_sr of NR's reading (--prepare) the PQ clip is measured: the passes hold one domain
+        sr = self.root / "prep" / "color_sr"
+        sr.mkdir(parents=True)
+        (sr / "manifest.json").write_text(json.dumps({"frame_range": {"first": 0, "last": 9}, "frame_count": 10, "width": 8, "height": 8, **pq}),
+                                          encoding="utf-8")
+        res, _calls = go(two, {"colorspace": "pq", "primaries": "bt2020"}, pq, nr_ab.Inputs(clip, color=sr))
+        self.assertEqual(res["variants"]["b"]["edit"]["psnr_y"], 40.0)
+        self.assertIsNotNone(res["input_temporal"])
+        # wide gamut: NR reads its codes as compare does - measured against the video
+        wide = {"colorspace": "srgb", "primaries": "bt2020"}
+        res, _calls = go(two, wide, wide)
+        self.assertEqual(res["variants"]["a"]["edit"]["psnr_y"], 40.0)
+        self.assertEqual(res["input_temporal"]["psnr_y"], 40.0)
+
     def test_masks_need_mask_passes(self):
         passes = self.root / "passes"
         a = self.args(clip="clip.mp4", passes=str(passes), project=None, prepare=False, color_dir=None, depth_dir=None, mv_dir=None, masks=True,
