@@ -209,6 +209,7 @@ void DepthStage::Finalize(int64_t index, PassImage depth, const ScaleShift& appl
             m.fps = options_.fps;
             m.sourceFile = options_.sourceFile;
             m.sourceHash = options_.sourceHash;
+            m.sourceFormat = options_.sourceFormat;  // TC-2: empty - not written (Manifest::ToJson)
             m.model = estimator_->Describe().value("model", estimator_->Name());
             m.depth.units = estimator_->IsMetric() ? "meters" : "relative";
             m.depth.relative = !estimator_->IsMetric();
@@ -225,6 +226,7 @@ void DepthStage::Finalize(int64_t index, PassImage depth, const ScaleShift& appl
                 d.fps = m.fps;
                 d.sourceFile = m.sourceFile;
                 d.sourceHash = m.sourceHash;
+                d.sourceFormat = m.sourceFormat;
                 d.model = m.model;
                 d.depth = m.depth;
                 d.stageParams = m.stageParams;

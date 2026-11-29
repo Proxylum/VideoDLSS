@@ -1850,6 +1850,7 @@ ProcessResult RunProcess(const ProcessOptions& options) {
                         spec.scenesDir = root / kScenesPass;
                         spec.sceneCutsId = sceneInput->second;
                     }
+                    spec.sourceFormat = d.sourceFormat;  // TASK-0082 (D24): the label StampPass gives color_fg - the child checks its colour token
                     spec.params = p;
                     spec.format = Get<std::string>(p, "format", "exr");
                     spec.sourceHash = sourceHash;

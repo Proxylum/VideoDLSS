@@ -1,0 +1,28 @@
+#pragma once
+
+#include <optional>
+#include <string>
+
+#include "convert/ColorPlan.h"
+#include "io/VideoDecoder.h"
+#include "pipeline/PassFingerprint.h"
+
+namespace dlssvid {
+
+// TASK-0082 (HDR step TC-2): the colour of a colour stage (upscale, nr, fg) from the source's plan - one rule for RunUpscale, RunNr and
+// RunFg, whoever calls them (process, the stage commands, the GUI's «Запустить стадию»):
+// - `color`: how the frames are read - Colour(), which throws ColourUnsupported for a source whose processing stops;
+// - `passColour`: what the colour pass holds - the manifest's colorspace / primaries ({srgb, ""} on the SDR path);
+// - `videoColor` / `videoTags`: how the preview video is encoded and tagged - ResultEncode() / EncodeTags() off the SDR path; on it none
+//   and untagged, as before (the decode matrix by ColorInfoFromStream, players taking their defaults);
+// - `sourceFormat`: the label with the colour token (SourceFormatLabel) - only with a token: an SDR source's pass keeps its manifest.
+template <class StageOptions>
+void ApplyStageColour(StageOptions& o, const ColorPlan& plan, const VideoStreamInfo& info) {
+    o.color = plan.Colour();
+    o.passColour = plan.ColourPass();
+    o.videoColor = plan.legacy ? std::nullopt : std::optional<ColorInfo>(plan.ResultEncode());
+    o.videoTags = plan.legacy ? ColorTags{} : plan.EncodeTags();
+    o.sourceFormat = plan.ColourToken().empty() ? std::string() : SourceFormatLabel(info.decoded, info.orientation, plan.ColourToken());
+}
+
+}  // namespace dlssvid

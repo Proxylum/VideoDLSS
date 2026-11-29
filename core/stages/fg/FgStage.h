@@ -41,6 +41,13 @@ struct FgStageOptions {
     bool disableWhenUnavailable = false;
     int64_t crashAfter = -1;             // development: terminate the process after N real frames (isolation test)
     ColorInfo color;
+    // TASK-0082 (HDR step TC-2): the rest of the source's reading (RunFg: ApplyStageColour; the defaults are the SDR path's) - the colour
+    // the colour pass must hold (Init refuses another) and color_fg holds, how the preview is encoded and tagged (none: by `color`,
+    // untagged), the label with the colour token (empty: none written; `process` stamps its own)
+    PassColour passColour;
+    std::optional<ColorInfo> videoColor;
+    ColorTags videoTags;
+    std::string sourceFormat;
     Rational fps;
     PixelAspect sar;                     // TASK-0073: the colour's pixels (RunFg: the source's) - DLSS-G's camera, the preview video
     std::string sourceFile, sourceHash;

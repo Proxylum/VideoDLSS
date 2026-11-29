@@ -38,6 +38,7 @@ public:
         bool asStage = false;
         std::string paramsJson, sourceHash;
         std::string sceneCutsId;  // --as-stage: the id of the list the runner planned with (PR-13)
+        std::string sourceFormat;  // --as-stage: the label the runner stamps color_fg with (TASK-0082, D24; none: an SDR source's)
         bool disableUnavailable = false;
         bool crashOnExit = false;  // isolation test: die after printing @result
         bool stall = false;        // isolation test: hang before reading the input

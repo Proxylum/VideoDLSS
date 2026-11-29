@@ -8,10 +8,21 @@
 #include "convert/ColorPlan.h"
 #include "gpu/GpuFrameCache.h"
 #include "pipeline/Pipeline.h"
+#include "stages/StageColour.h"
 #include "util/Error.h"
 #include "util/Log.h"
 
 namespace dlssvid {
+
+namespace {
+
+// The folder a colour pass lies in, by its name («color_nr\» has no filename): what the settings note and the stage's errors name.
+std::string PassFolderName(std::filesystem::path dir) {
+    if (!dir.has_filename()) dir = dir.parent_path();
+    return dir.filename().string();
+}
+
+}  // namespace
 
 FgStage::FgStage(FgStageOptions options, std::unique_ptr<IFrameGenerator> generator) : options_(std::move(options)), injected_(std::move(generator)) {}
 
@@ -34,6 +45,9 @@ void FgStage::Init(const StageConfig& config, D3D12Device& device) {
     if (!options_.colorDir.empty()) {
         colorReader_.emplace(PassReader::Open(options_.colorDir));
         if (colorReader_->Man().channels.size() < 3) Throw("fg: --color-dir must be a colour pass (color_nr / color_sr)");
+        // TC-2: the colour this source reads as - a pass of another domain (exported codes, made before HDR was read) is recomputed
+        if (const std::string why = PassColourMismatch(colorReader_->Man(), options_.passColour, PassFolderName(options_.colorDir)); !why.empty())
+            Throw("fg: " + why);
     }
     if (!options_.depthDir.empty()) {
         depthReader_.emplace(PassReader::Open(options_.depthDir));
@@ -115,9 +129,11 @@ void FgStage::Setup(uint32_t w, uint32_t h) {
     if (!options_.outputDir.empty()) {
         Manifest m = Manifest::ForPass(PassKind::ColorFg, w, h, options_.format);
         m.fps = options_.fps.num > 0 ? Rational{options_.fps.num * options_.multiplier, options_.fps.den} : options_.fps;
-        m.colorspace = "srgb";
+        m.colorspace = options_.passColour.colorspace;  // TC-2: the plan's colour - srgb (log of a log source); primaries off the SDR path only
+        m.primaries = options_.passColour.primaries;
         m.sourceFile = options_.sourceFile;
         m.sourceHash = options_.sourceHash;
+        m.sourceFormat = options_.sourceFormat;  // the label with the colour token; empty - not written
         m.stageParams = generator_->Describe();
         m.stageParams["multiplier"] = options_.multiplier;
         m.stageParams["source_fps"] = options_.fps.num > 0 ? options_.fps.ToDouble() : 0.0;
@@ -132,6 +148,7 @@ void FgStage::Setup(uint32_t w, uint32_t h) {
         const Rational base = options_.fps.num > 0 ? options_.fps : Rational{30, 1};
         eo.frameRate = Rational{base.num * options_.multiplier, base.den};
         eo.sar = options_.sar;  // the grid, shown in its proportions (TASK-0073)
+        eo.color = options_.videoTags;  // TC-2: SDR from HDR tagged bt709 - an SDR source's preview untagged, as before
         encoder_ = std::make_unique<VideoEncoder>(options_.videoOut, FrameDesc{w, h, PixelFormat::Yuv420p}, eo);
         encoder_->Open();
     }
@@ -154,9 +171,7 @@ void FgStage::Process(FrameContext& ctx) {
     if (colorReader_) {
         if (!colorReader_->HasFrame(frame.index)) Throw("fg: " + options_.colorDir.string() + " has no frame " + std::to_string(frame.index));
         cpuCur_ = colorReader_->ReadFrame(frame.index);
-        std::filesystem::path dir = options_.colorDir;  // which pass: the settings note follows it (PR-11); «color_nr\» has no filename
-        if (!dir.has_filename()) dir = dir.parent_path();
-        source = "pass:" + dir.filename().string();
+        source = "pass:" + PassFolderName(options_.colorDir);  // which pass: the settings note follows it (PR-11)
     } else if (options_.useCachePasses && slot && slot->passes.count("color_nr") && slot->passes.at("color_nr").texture) {
         cpuCur_ = ctx.cache.DownloadPass(*slot, "color_nr");
         source = "slot:color_nr";
@@ -228,7 +243,7 @@ void FgStage::Process(FrameContext& ctx) {
             if (writer_) writer_->WriteFrame(FgInterpIndex(i - 1, k, options_.multiplier), g);
             if (encoder_) {
                 CpuFrame yuv;
-                RgbToYuv420p(g, options_.color, yuv);
+                RgbToYuv420p(g, options_.videoColor.value_or(options_.color), yuv);  // TC-2: the result's matrix, not the decode's
                 encoder_->WriteFrame(yuv);
             }
             ++(cut ? stats_.duplicated : stats_.generated);
@@ -243,7 +258,7 @@ void FgStage::Process(FrameContext& ctx) {
     if (writer_) writer_->WriteFrame(FgRealIndex(i, options_.multiplier), real);
     if (encoder_) {
         CpuFrame yuv;
-        RgbToYuv420p(real, options_.color, yuv);
+        RgbToYuv420p(real, options_.videoColor.value_or(options_.color), yuv);
         encoder_->WriteFrame(yuv);
     }
     ++stats_.frames;
@@ -296,7 +311,8 @@ void FgStage::Shutdown() {
 FgRunResult RunFg(VideoDecoder& decoder, D3D12Device& device, FgStageOptions options, int64_t maxFrames, const std::function<void(int64_t)>& progress, const nlohmann::json& params,
                   const std::function<void(const FgRunResult&)>& onWritten) {
     const auto& info = decoder.Info();
-    options.color = ResolveColor(info).Colour();
+    const ColorPlan plan = ResolveColor(info);
+    ApplyStageColour(options, plan, info);  // TC-2: process (its child process too), the standalone command and the GUI's stage run alike
     options.fps = info.frameRate;
     // TASK-0073: the pixels of the colour FG reads (a pass of the build before may be square already) - process (its child process too) and
     // the standalone command alike
@@ -313,6 +329,7 @@ FgRunResult RunFg(VideoDecoder& decoder, D3D12Device& device, FgStageOptions opt
     int64_t n = 0;
     while (maxFrames < 0 || n < maxFrames) {
         if (!decoder.NextFrame(frame)) break;
+        RequireOneColourClass(decoder, plan, "fg");  // TC-2: a frame of another class is not read with this plan's colour
         pipeline.Cache().Acquire(frame.index, frame.desc);
         pipeline.ProcessFrame(frame);
         ++n;

@@ -80,6 +80,7 @@ void FlowStage::EnsureWriters(uint32_t w, uint32_t h) {
     m.fps = options_.fps;
     m.sourceFile = options_.sourceFile;
     m.sourceHash = options_.sourceHash;
+    m.sourceFormat = options_.sourceFormat;  // TC-2: empty - not written (Manifest::ToJson)
     m.model = estimator_->Describe().value("model", estimator_->Name());
     m.stageParams = estimator_->Describe();
     rawWriter_ = std::make_unique<PassWriter>(RawDir(), m);
@@ -89,6 +90,7 @@ void FlowStage::EnsureWriters(uint32_t w, uint32_t h) {
         d.fps = m.fps;
         d.sourceFile = m.sourceFile;
         d.sourceHash = m.sourceHash;
+        d.sourceFormat = m.sourceFormat;
         d.model = m.model;
         d.stageParams = m.stageParams;
         d.stageParams["dilate"] = options_.convert.dilateRadius;

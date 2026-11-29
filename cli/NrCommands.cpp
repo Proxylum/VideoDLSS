@@ -637,7 +637,9 @@ void NrCommands::Register(CLI::App& app) {
     nr_->add_flag("--no-scenes,--no_scenes", na_.noScenes, "no scene-cut list: the history runs across cuts");
     nr_->add_option("--skin-blend,--skin_blend", na_.skinBlend, "edit strength inside mask_face / mask_skin (0 = keep the input)")->default_val(1.f);
     nr_->add_option("--tonemap", na_.tonemap, "passthrough | aces | reinhard")->default_val("passthrough");
-    nr_->add_option("--input-transfer,--input_transfer", na_.inputTransfer, "srgb | linear | pq | hlg")->default_val("srgb");
+    nr_->add_option("--input-transfer,--input_transfer", na_.inputTransfer,
+                    "srgb | linear | pq | hlg (a PQ / HLG video is read into SDR itself: no curve is applied to it)")
+        ->default_val("srgb");
     nr_->add_option("--exposure", na_.exposure, "exposure in stops (EV) before the tonemap: +1 doubles linear light, 0 = unchanged")->default_val(0.f);
     nr_->add_option("--format", na_.format, "exr | png16 | tiff | npz | raw")->default_val("exr");
     nr_->add_option("--video", na_.video, "also encode the result into this video file (no audio)");

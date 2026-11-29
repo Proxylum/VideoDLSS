@@ -97,7 +97,10 @@ nlohmann::json Nr(const Manifest& m) {
     if (p.contains("tonemap") && p["tonemap"].is_object()) {
         const nlohmann::json& t = p["tonemap"];
         if (t.value("curve", std::string("passthrough")) != "passthrough") s["tonemap"] = t["curve"];
-        if (t.value("input_transfer", std::string("srgb")) != "srgb") s["input_transfer"] = t["input_transfer"];
+        if (t.contains("input_transfer_asked") && t["input_transfer_asked"].is_string())  // TASK-0082: asked, not applied to SDR from HDR
+            s["input_transfer"] = t.value("input_transfer", std::string("srgb")) + " (" + t["input_transfer_asked"].get<std::string>() + " " +
+                                  t.value("input_transfer_note", std::string("not applied")) + ")";
+        else if (t.value("input_transfer", std::string("srgb")) != "srgb") s["input_transfer"] = t["input_transfer"];
         if (t.contains("exposure_ev") && t["exposure_ev"].is_number() && t["exposure_ev"].get<double>() != 0.0) s["exposure"] = t["exposure_ev"];
     }
     if (p.contains("masks") && p["masks"].is_array() && !p["masks"].empty()) {

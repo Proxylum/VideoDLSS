@@ -46,6 +46,13 @@ struct UpscaleStageOptions {
     std::filesystem::path videoOut;        // optional preview video (no audio)
     std::string videoCodec = "h264_nvenc";
     ColorInfo color;
+    // TASK-0082 (HDR step TC-2): the rest of the source's reading (RunUpscale: ApplyStageColour; the defaults are the SDR path's) - what
+    // color_sr holds (its colorspace / primaries), how the preview is encoded and tagged (none: by `color`, untagged), the label with the
+    // colour token (empty: none written; `process` stamps its own)
+    PassColour passColour;
+    std::optional<ColorInfo> videoColor;
+    ColorTags videoTags;
+    std::string sourceFormat;
     Rational fps;
     std::string sourceFile, sourceHash;
     std::function<void(int64_t frame, double ms)> onFrame;

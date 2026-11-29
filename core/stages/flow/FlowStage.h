@@ -32,6 +32,9 @@ struct FlowStageOptions {
     ColorInfo color;
     Rational fps;
     std::string sourceFile, sourceHash;
+    // TASK-0082 (HDR step TC-2): the label of the source with its guide colour token (SourceFormatLabel) for both manifests - empty (an SDR
+    // source, `process`, which stamps its own): none written
+    std::string sourceFormat;
     bool uploadToGpu = true;
     bool computeWarpPsnr = true;
     std::function<void(int64_t frame, double warpPsnr)> onFrame;

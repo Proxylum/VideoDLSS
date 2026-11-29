@@ -1,19 +1,32 @@
 // TASK-0082 (HDR step TC-2): an HDR source processed as SDR BT.709 from HDR (the token sdr1) - Output/hdr-design/tc-plan.md §7.2. First the
 // helpers its tests build their sources from and read their results with (TestClips.h; the reference light: HdrReference.h): exact codes
 // in, the same codes out, the tags and records as given - before any test reads the product's numbers off them. CPU cases on FFV1 / ProRes.
+// Then the colour stages (upscale, nr, fg) on WARP: their passes and previews, what colour pass they read, NR's input curve, the colour
+// token the fg child checks.
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
+#include <nlohmann/json.hpp>
 
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
 #include "HdrReference.h"
 #include "TestClips.h"
+#include "gpu/D3D12Device.h"
+#include "io/VideoDecoder.h"
 #include "passes/Manifest.h"
 #include "passes/PassSequence.h"
+#include "pipeline/SettingsNote.h"
+#include "stages/fg/FgStage.h"
+#include "stages/nr/NrStage.h"
 #include "util/Error.h"
+#include "util/Subprocess.h"
 
 using namespace dlssvid;
 using namespace dlssvid::test;
@@ -30,6 +43,41 @@ std::filesystem::path Dir(const char* name) {
 
 // a code of 10 bits at another depth (the same level: narrow range scales by the power of two)
 int At(int code10, int bits) { return bits >= 10 ? code10 << (bits - 10) : code10 >> (10 - bits); }
+
+// The CLI with its log (stdout and stderr) in a file: what a refusal said. Arguments without quotes of their own (cmd.exe).
+struct CliRun {
+    int code = 0;
+    std::string out;
+};
+CliRun RunAll(const std::vector<std::string>& args, const std::filesystem::path& log) {
+    std::string cmd = "\"\"" DLSSVID_CLI_PATH "\"";
+    for (const auto& a : args) cmd += " \"" + a + "\"";
+    cmd += " > \"" + log.string() + "\" 2>&1\"";
+    CliRun r;
+    r.code = std::system(cmd.c_str());
+    std::ifstream in(log, std::ios::binary);
+    r.out.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    return r;
+}
+// The CLI through Subprocess (any argument, JSON too); its exit code
+uint32_t RunCli(std::vector<std::string> args) {
+    args.insert(args.begin(), DLSSVID_CLI_PATH);
+    return Subprocess::Run(args);
+}
+
+nlohmann::json ReadJson(const std::filesystem::path& p) {
+    std::ifstream f(p);
+    return nlohmann::json::parse(f);
+}
+
+// 2020 red (294/387/960) and the 203-nit grey (573) of the TC-2 tests, 10-bit narrow range
+constexpr YuvCodes kGrey573{573, 512, 512};
+constexpr YuvCodes kRed2020{294, 387, 960};
+
+// codes within `tol` of each other, each of Y', Cb and Cr
+bool Near(const YuvCodes& a, const YuvCodes& b, int tol) {
+    return std::abs(a.y - b.y) <= tol && std::abs(a.cb - b.cb) <= tol && std::abs(a.cr - b.cr) <= tol;
+}
 
 }  // namespace
 
@@ -194,4 +242,191 @@ TEST_CASE("A colour pass written for a test says the colour and label it was giv
     ColourPassSpec depth;
     depth.kind = PassKind::DepthRaw;
     CHECK_THROWS_WITH(WriteColourPass(dir / "depth", depth), ContainsSubstring("no colour pass"));
+}
+
+// I15 (tc-plan §7.2, §15.7-§15.8): a colour stage's preview of a PQ source is the result's SDR BT.709 - put to Y'CbCr by BT.709 and tagged
+// 1/1/1 (an SDR source's preview keeps the decode matrix untagged: I2) - and its pass says the colour it holds and the colour token of its
+// label. 2020 red 294/387/960 is V' (1, 0.31354, 0.26534) after G1, in 8 bits 115.87 / 104.98 / 205.38.
+TEST_CASE("upscale, nr and fg --video of a PQ clip: tags 1/1/1, red by BT.709", "[integration][hdr][sdr1]") {
+    const auto dir = Dir("previews");
+    // the 203-nit grey with a stripe of 2020 red over the right half
+    const auto clip = WriteFlatClip(dir / "pq.mkv", PqFfv1Spec(), FlatPicture{kGrey573, {CodePatch{32, 0, 32, 48, kRed2020}}});
+    struct Cmd {
+        const char* stage;
+        std::vector<std::string> extra;
+        const char* pass;
+        uint32_t scale;
+    };
+    const std::vector<Cmd> cmds = {{"upscale", {"--backend", "bicubic"}, "color_sr", 2},
+                                   {"nr", {"--backend", "stub", "--intensity", "0"}, "color_nr", 1},
+                                   {"fg", {"--backend", "blend", "--multiplier", "2"}, "color_fg", 1}};
+    for (const Cmd& c : cmds) {
+        INFO(c.stage);
+        const auto passes = dir / (std::string(c.stage) + "_passes");
+        const auto video = dir / (std::string(c.stage) + ".mkv");
+        std::vector<std::string> args{c.stage, "-i", clip.string(), "-o", passes.string(), "--warp", "--video", video.string(), "--codec", "ffv1"};
+        args.insert(args.end(), c.extra.begin(), c.extra.end());
+        const CliRun r = RunAll(args, dir / (std::string(c.stage) + ".log"));
+        INFO(r.out);
+        REQUIRE(r.code == 0);
+        const std::vector<RawTags> tags = FrameColors(video);
+        REQUIRE(tags.size() == 1);
+        CHECK(tags[0] == Tags(1, 1, 1, 1));
+        for (const int64_t frame : {0, 1}) {
+            INFO("frame " << frame);
+            const YuvSample red = SampleAt(video, frame, 48 * c.scale, 24 * c.scale);
+            CHECK(red.bitDepth == 8);
+            INFO("red " << red.codes);
+            CHECK(Near(red.codes, YuvCodes{116, 105, 205}, 1));  // BT.709; BT.2020's matrix gives 124 / 101 / 205
+            const YuvSample grey = SampleAt(video, frame, 8 * c.scale, 24 * c.scale);
+            INFO("grey " << grey.codes);
+            CHECK(Near(grey.codes, YuvCodes{214, 128, 128}, 1));  // V' 0.90390
+        }
+        // the pass: SDR BT.709, labelled with the colour token of the source's reading
+        const Manifest m = Manifest::Load(passes / c.pass);
+        CHECK(m.colorspace == "srgb");
+        CHECK(m.primaries == "bt709");
+        CHECK(m.sourceFormat == "yuv420p10+c.pq.sdr1");
+    }
+}
+
+// I12 (tc-plan §7.2): NR and FG read a colour pass of their source's colour only - exported PQ codes and a pass made before HDR was read
+// (no primaries) are refused before any frame, naming the pass and what to do; an SDR source's pair reads as before.
+TEST_CASE("NR and FG refuse a colour pass of another domain with what to recompute", "[integration][hdr][sdr1]") {
+    const auto dir = Dir("pass_domain");
+    const auto pq = PqFfv1(dir, "pq.mkv");
+    const auto sdr = WriteClip(dir / "sdr.mkv", Small("ffv1", "yuv420p"));
+    D3D12Device dev({true, false});
+    auto pass = [&](const char* folder, PassKind kind, const char* colorspace, const char* primaries) {
+        ColourPassSpec s;
+        s.kind = kind;
+        s.colorspace = colorspace;
+        s.primaries = primaries;
+        return WriteColourPass(dir / folder / std::string(ToString(kind)), s);
+    };
+    // what export writes of a PQ source (its codes), what a stage of this build writes of it (SDR BT.709), a pass of before
+    const auto srCodes = pass("codes", PassKind::ColorSr, "pq", "bt2020");
+    const auto srSdr1 = pass("sdr1", PassKind::ColorSr, "srgb", "bt709");
+    const auto srBefore = pass("before", PassKind::ColorSr, "srgb", "");
+    const auto nrCodes = pass("codes", PassKind::ColorNr, "pq", "bt2020");
+    const auto nrSdr1 = pass("sdr1", PassKind::ColorNr, "srgb", "bt709");
+    const auto nrBefore = pass("before", PassKind::ColorNr, "srgb", "");
+    // "" when the stage ran, else its error
+    auto nr = [&](const std::filesystem::path& clip, const std::filesystem::path& colorDir, const char* out) {
+        NrStageOptions o;
+        o.backend = "stub";
+        o.intensity = 0.f;
+        o.colorDir = colorDir;
+        o.outputDir = dir / out;
+        VideoDecoder dec(clip);
+        try {
+            RunNr(dec, dev, o);
+        } catch (const std::exception& e) {
+            return std::string(e.what());
+        }
+        return std::string();
+    };
+    auto fg = [&](const std::filesystem::path& clip, const std::filesystem::path& colorDir, const char* out) {
+        FgStageOptions o;
+        o.backend = "blend";
+        o.colorDir = colorDir;
+        o.outputDir = dir / out;
+        VideoDecoder dec(clip);
+        try {
+            RunFg(dec, dev, o);
+        } catch (const std::exception& e) {
+            return std::string(e.what());
+        }
+        return std::string();
+    };
+
+    // PQ: the codes and a pass of before are refused, with nothing written
+    CHECK(nr(pq, srCodes, "nr_codes") == "nr: color_sr holds pq / bt2020 colour, this source reads as srgb / bt709 - recompute it");
+    CHECK(nr(pq, srBefore, "nr_before") == "nr: color_sr was made before HDR and wide-gamut sources were read - recompute it");
+    CHECK(fg(pq, nrCodes, "fg_codes") == "fg: color_nr holds pq / bt2020 colour, this source reads as srgb / bt709 - recompute it");
+    CHECK(fg(pq, nrBefore, "fg_before") == "fg: color_nr was made before HDR and wide-gamut sources were read - recompute it");
+    CHECK(fg(pq, srCodes, "fg_sr_codes") == "fg: color_sr holds pq / bt2020 colour, this source reads as srgb / bt709 - recompute it");
+    for (const char* out : {"nr_codes", "nr_before", "fg_codes", "fg_before", "fg_sr_codes"}) {
+        INFO(out);
+        CHECK_FALSE(std::filesystem::exists(dir / out));
+    }
+    // PQ: SDR BT.709 from HDR is read, and passed on
+    CHECK(nr(pq, srSdr1, "nr_sdr1") == "");
+    CHECK(Manifest::Load(dir / "nr_sdr1" / "color_nr").primaries == "bt709");
+    CHECK(fg(pq, nrSdr1, "fg_sdr1") == "");
+    CHECK(Manifest::Load(dir / "fg_sdr1" / "color_fg").primaries == "bt709");
+    // an SDR source: its pair as before; a pass of a source that is not SDR is refused
+    CHECK(nr(sdr, srBefore, "sdr_nr") == "");
+    CHECK(fg(sdr, nrBefore, "sdr_fg") == "");
+    const nlohmann::json legacy = Manifest::Load(dir / "sdr_fg" / "color_fg").ToJson();
+    CHECK(legacy["colorspace"] == "srgb");
+    CHECK_FALSE(legacy.contains("primaries"));
+    CHECK_FALSE(legacy["source"].contains("format"));
+    CHECK(nr(sdr, srSdr1, "sdr_nr_sdr1") == "nr: color_sr holds srgb / bt709 colour of a source that is not SDR, this source reads as SDR - recompute it");
+    CHECK(fg(sdr, nrCodes, "sdr_fg_codes") == "fg: color_nr holds pq / bt2020 colour of a source that is not SDR, this source reads as SDR - recompute it");
+}
+
+// I16 (tc-plan §7.2): asked for the PQ input curve, NR on a PQ source takes the SDR BT.709 it is given as SDR - the curve would bend the
+// 203-nit grey (V' 0.9039) to white - and says so: the manifest names what was applied and what was asked, the settings note both. The
+// plan's note (convert.nr_curve_not_applied) comes with the processing notes (tc-plan §4.1; plan step 6, I23).
+TEST_CASE("NR with input transfer PQ on a PQ clip applies no curve and says so in manifest, note and plan", "[integration][hdr][sdr1]") {
+    const auto dir = Dir("nr_pq");
+    const auto clip = WriteFlatClip(dir / "pq.mkv", PqFfv1Spec(), FlatPicture{kGrey573, {}});
+    const auto passes = dir / "passes";
+    const CliRun r = RunAll({"process", "-i", clip.string(), "-o", (dir / "out.mkv").string(), "--passes", passes.string(), "--warp", "--stages", "nr", "--param",
+                             "nr.backend=stub", "--param", "nr.intensity=0", "--param", "nr.input_transfer=pq", "--codec", "ffv1"},
+                            dir / "run.log");
+    INFO(r.out);
+    REQUIRE(r.code == 0);
+    const nlohmann::json j = ReadJson(passes / "color_nr" / Manifest::kFileName);
+    CHECK(j["stage_params"]["tonemap"].dump() ==
+          R"({"curve":"passthrough","exposure_ev":0.0,"input_transfer":"srgb","input_transfer_asked":"pq","input_transfer_note":"not applied: HDR source"})");
+    CHECK_FALSE(j["stage_params"].contains("input_transfer_asked"));
+    CHECK(j["colorspace"] == "srgb");
+    CHECK(j["primaries"] == "bt709");
+    const std::string note = BuildSettingsNote(passes, "color_nr");
+    REQUIRE(note.find(" | ") != std::string::npos);
+    CHECK(note.substr(note.find(" | ")) == " | nr: stub (no model) intensity=0 input_transfer=srgb (pq not applied: HDR source)");
+    const PassReader rd = PassReader::Open(passes / "color_nr");
+    for (const int64_t i : {int64_t{0}, rd.Man().lastFrame}) {
+        const PassImage f = rd.ReadFrame(i);
+        for (size_t ch = 0; ch < 3; ++ch) {
+            INFO("frame " << i << " channel " << ch);
+            CHECK(f.Get(20, 20, ch) == Catch::Approx(0.9039).margin(2e-3));
+        }
+    }
+}
+
+// I33 (tc-plan §7.2, D24): `process` stamps color_fg with its label while the fg child reads the frames' colour by its own first look -
+// the child refuses a colour token of the label its reading does not give (an absent label is an SDR one), before it reads a frame.
+TEST_CASE("fg --as-stage refuses a planned colour token its own reading does not give", "[integration][hdr][sdr1][cli][fg]") {
+    const auto dir = Dir("fg_as_stage");
+    const auto pq = PqFfv1(dir, "pq.mkv");
+    const auto sdr = WriteClip(dir / "sdr.mkv", Small("ffv1", "yuv420p10le"));
+    // a refusal: its text (the backend is never reached)
+    auto refused = [&](const std::filesystem::path& clip, const char* out, std::vector<std::string> label) {
+        std::vector<std::string> args{"fg", "--as-stage", "--warp", "-i", clip.string(), "-o", (dir / out).string(), "--no-auto"};
+        args.insert(args.end(), label.begin(), label.end());
+        const CliRun r = RunAll(args, dir / (std::string(out) + ".log"));
+        CHECK(r.code != 0);
+        CHECK_FALSE(std::filesystem::exists(dir / out / "color_fg"));
+        return r.out;
+    };
+    CHECK_THAT(refused(pq, "pq_untokened", {"--source-format", "yuv420p10"}),
+               ContainsSubstring("fg: the source's colour reads otherwise here (c.pq.sdr1) than in the plan (no colour token): run again"));
+    CHECK_THAT(refused(pq, "pq_unlabelled", {}), ContainsSubstring("reads otherwise here (c.pq.sdr1) than in the plan (no colour token)"));
+    CHECK_THAT(refused(pq, "pq_hlg", {"--source-format", "yuv420p10+c.hlg.sdr1"}),
+               ContainsSubstring("reads otherwise here (c.pq.sdr1) than in the plan (c.hlg.sdr1)"));
+    CHECK_THAT(refused(sdr, "sdr_pq", {"--source-format", "yuv420p10+c.pq.sdr1"}),
+               ContainsSubstring("fg: the source's colour reads otherwise here (no colour token) than in the plan (c.pq.sdr1): run again"));
+
+    // the token of its own reading: it runs (blend), color_fg is SDR BT.709 under its own label
+    CHECK(RunCli({"fg", "--as-stage", "--warp", "-i", pq.string(), "-o", (dir / "pq_ok").string(), "--no-auto", "--params-json", R"({"backend":"blend"})",
+                  "--source-format", "yuv420p10+c.pq.sdr1"}) == 0);
+    const Manifest m = Manifest::Load(dir / "pq_ok" / "color_fg");
+    CHECK(m.primaries == "bt709");
+    CHECK(m.sourceFormat == "yuv420p10+c.pq.sdr1");
+    CHECK(RunCli({"fg", "--as-stage", "--warp", "-i", sdr.string(), "-o", (dir / "sdr_ok").string(), "--no-auto", "--params-json", R"({"backend":"blend"})",
+                  "--source-format", "yuv420p10"}) == 0);
+    CHECK(Manifest::Load(dir / "sdr_ok" / "color_fg").sourceFormat.empty());
 }
