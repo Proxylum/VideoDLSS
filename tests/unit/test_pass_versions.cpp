@@ -338,7 +338,9 @@ TEST_CASE("WithoutRunDebris: any failure removes what its run changed, the excep
               return 7;
           }) == 7);
     CHECK(Manifest::Exists(root / "color_sr"));
-    // nothing written before the failure: the folders stay as they were
+    // nothing written before the failure: the folders stay as they were (MakePass writes its frames after the manifest - a PassWriter
+    // never does: the times of another run's pass, as for the folders above)
+    for (const auto& e : std::filesystem::directory_iterator(root / "color_sr")) std::filesystem::last_write_time(e.path(), old);
     CHECK_THROWS_AS(WithoutRunDebris("depth", {root / "depth_raw", root / "mv_raw", root / "color_sr"}, []() -> int { throw std::runtime_error("init"); }),
                     std::runtime_error);
     CHECK(Manifest::Exists(root / "depth_raw"));
