@@ -1341,6 +1341,12 @@ nlohmann::json ProcessPlan::ToJson() const {
     nlohmann::json w = nlohmann::json::array();
     for (const PlanNote& n : warnings) w.push_back({{"key", n.key}, {"level", n.level}, {"scope", n.scope}, {"text", n.text}});
     j["warnings"] = w;
+    if (colour) {  // TASK-0083: off the SDR path only - an SDR plan's JSON has no key (not even null); the tags by FFmpeg's names
+        const ColorTags& t = colour->tags;
+        j["colour"] = {{"domain", std::string(ToString(colour->domain))},
+                       {"tags", {{"matrix", MatrixName(t.matrix)}, {"primaries", PrimariesName(t.primaries)}, {"transfer", TrcName(t.transfer)},
+                                 {"range", RangeName(t.range)}}}};
+    }
     return j;
 }
 
@@ -1572,9 +1578,11 @@ ProcessPlan PlanProcess(const ProcessOptions& options) {
             info = probe.Info();
         }
         if (const DecodeSupport s = CheckDecodeSupport(info); !s.Ok()) throw DecodeUnavailable(s, "process: " + options.input.string() + ": " + s.why);
-        plan.warnings = ResolveColor(info).notes;
+        const ColorPlan colour = ResolveColor(info);
+        plan.warnings = colour.notes;
         const PassthroughColour pc = PlanPassthroughColour(info, options.codec, options.outputFormat, options.output, "process: " + options.input.string());
         plan.warnings.insert(plan.warnings.end(), pc.encodeNotes.begin(), pc.encodeNotes.end());
+        plan.colour = PlanColourOf(colour, false);  // TASK-0083: the source as it is
         return plan;
     }
     const Prepared pr = Prepare(options);
@@ -1614,8 +1622,10 @@ ProcessPlan PlanProcess(const ProcessOptions& options) {
         const PassthroughColour pc = PlanPassthroughColour(pr.info, options.codec, options.outputFormat, options.output, "process: " + options.input.string());
         plan.warnings.insert(plan.warnings.end(), pc.encodeNotes.begin(), pc.encodeNotes.end());
         if (!pr.wanted.empty() && !pr.colour.legacy) plan.warnings.push_back(AsIsNote(pr.colour));  // TASK-0082: and not as SDR
+        plan.colour = PlanColourOf(pr.colour, false);  // TASK-0083: with any stage on or none - no colour pass is no SDR
     } else if (options.encode) {  // TASK-0082: the colour pass encoded - what processing did and what the result's encoding keeps
         AddNotes(plan.warnings, ResultNotes(pr, options));
+        plan.colour = PlanColourOf(pr.colour, true);  // TASK-0083: its stages passed RequireColour (Prepare): EncodeTags does not throw
     }
     return plan;
 }

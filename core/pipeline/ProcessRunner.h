@@ -182,6 +182,9 @@ struct ProcessPlan {
     // of their inputs (StageDecision::notes, each once), with a colour pass encoded what processing does and the result's encoding keeps
     // (scope "convert": SDR from HDR ...; "encode": the result's tags), without one that the source is written as it is (encode.as_is)
     std::vector<PlanNote> warnings;
+    // TASK-0083 (TC-3): the colour the result is written in (PlanColourOf: SDR from HDR, the codes, the source as it is) - nullopt for an
+    // SDR source on the legacy path and when no result is written (--no-encode); ToJson writes "colour" only when it is set
+    std::optional<PlanColour> colour;
     nlohmann::json ToJson() const;
 };
 
