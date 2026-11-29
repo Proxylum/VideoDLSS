@@ -35,7 +35,8 @@ PassFolderBefore PassFolderBeforeOf(const std::filesystem::path& dir);
 // it. A pass the run did not touch - signed or not (a standalone command's, an incomplete one completed in place) - is not.
 bool ChangedByRun(const PassFolderBefore& before);
 
-// Removes the debris `dir`: its bytes; nullopt when it could not be removed (logged, the line started by `who`)
+// Removes the debris `dir`, its manifest first: its bytes; nullopt when it could not be removed (logged, the line started by `who`) -
+// what is left then has no manifest, unless that one could not be removed
 std::optional<uint64_t> RemoveRunDebris(const std::filesystem::path& dir, const std::string& who = "process");
 
 // The folders of `before` a run that failed with `failure` changed (ChangedByRun) removed, each said in the log - "<stage>: <dir> removed:

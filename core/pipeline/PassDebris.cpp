@@ -63,7 +63,10 @@ bool ChangedByRun(const PassFolderBefore& before) {
 std::optional<uint64_t> RemoveRunDebris(const std::filesystem::path& dir, const std::string& who) {
     const uint64_t bytes = DirectoryBytes(dir);
     std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
+    // the manifest first (TASK-0083): a folder whose removal stops at a file held open (an antivirus, the indexer) has none then - no
+    // run takes what is left for a pass (DecideStage: missing, retired as _partial); with it, a cut pass would stay adoptable in MKV
+    std::filesystem::remove(dir / Manifest::kFileName, ec);
+    if (!ec) std::filesystem::remove_all(dir, ec);
     if (!ec) return bytes;
     Log()->warn("{}: cannot remove the partial {} {}: {}", who, dir.filename().string(), dir.string(), ec.message());
     return std::nullopt;

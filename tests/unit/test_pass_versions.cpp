@@ -282,6 +282,16 @@ TEST_CASE("PassDebris: a class change counts what its run changed only, fg's rul
     REQUIRE(bytes);
     CHECK(*bytes > 0);
     CHECK_FALSE(std::filesystem::exists(root / "color_sr"));
+    // TASK-0083: a frame held open (an antivirus, the indexer) stops the removal - the manifest goes first, so what is left is no pass
+    MakePass(root, "color_nr", "", "2026-11-29T10:00:00Z", 2);
+    {
+        std::ifstream held(root / "color_nr" / Manifest::Load(root / "color_nr").FrameFileName(0), std::ios::binary);  // no delete sharing
+        REQUIRE(held);
+        CHECK_FALSE(RemoveRunDebris(root / "color_nr", "nr"));
+        CHECK_FALSE(Manifest::Exists(root / "color_nr"));
+    }
+    CHECK(RemoveRunDebris(root / "color_nr", "nr"));
+    CHECK_FALSE(std::filesystem::exists(root / "color_nr"));
 }
 
 // TASK-0083: a stage's run that fails in any way - a frame of another size mid-stream, a backend's error, a frame of another colour class -
