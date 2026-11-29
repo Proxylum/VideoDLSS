@@ -8,6 +8,7 @@
 #include "convert/ColorPlan.h"
 #include "gpu/ComputeKernel.h"
 #include "gpu/GpuFrameCache.h"
+#include "pipeline/PassDebris.h"
 #include "pipeline/PassVersions.h"
 #include "pipeline/Pipeline.h"
 #include "stages/ParamSchema.h"
@@ -713,7 +714,7 @@ NrRunResult RunNr(VideoDecoder& decoder, D3D12Device& device, NrStageOptions opt
     };
     std::vector<std::filesystem::path> dirs;  // the folder the run writes (NrStage::OutDir)
     if (!options.outputDir.empty()) dirs.push_back(options.outputDir / "color_nr");
-    return WithoutClassChangeDebris("nr", dirs, [&] { return RunNrFrames(decoder.Info(), plan, device, std::move(options), next, maxFrames, progress, params); });
+    return WithoutRunDebris("nr", dirs, [&] { return RunNrFrames(decoder.Info(), plan, device, std::move(options), next, maxFrames, progress, params); });
 }
 
 NrRunResult RunNrFromPasses(const VideoStreamInfo& info, D3D12Device& device, NrStageOptions options, int64_t from, int64_t count,

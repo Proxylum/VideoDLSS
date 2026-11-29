@@ -6,11 +6,14 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <nlohmann/json.hpp>
 
 #include "TestClips.h"
+#include "io/VideoDecoder.h"
 #include "passes/Manifest.h"
 #include "passes/ScenesPass.h"
 #include "pipeline/PassFingerprint.h"
@@ -711,4 +714,167 @@ TEST_CASE("VDA model choice in the plan: versions, licence, foreign model, VRAM"
     run.forceStages = {"depth"};
     CHECK_THROWS_WITH(RunProcess(run), ContainsSubstring("видеопамяти"));  // a forced run is a run
     CHECK(Manifest::Load(o.passesRoot / "depth_dlss").fingerprint == tooBig.fingerprint);  // refused before retiring it
+}
+
+// ---- TASK-0083: a stage failing mid-video leaves no pass cut at the failure ----
+
+namespace {
+
+// An MKV (no frame count: PassComplete looks at the last frame and the source hash only) whose frame size changes mid-stream: frames
+// 0-5 are 64x48, 6-9 80x48 - ProRes packets of a clip of the wider size put in from packet 6 on (each packet a whole picture with its
+// own size; the decoder gives the frames as they are). Every stage fails at frame 6: upscale, nr and fg «frame size changed
+// mid-stream», depth and flow at their pass writer - after frames before it went to their passes.
+std::filesystem::path SizeChangeClip(const std::filesystem::path& dir) {
+    ClipSpec wide;
+    wide.codec = "prores_ks";
+    wide.pixFmt = "yuv422p10le";
+    wide.width = 80;
+    wide.height = 48;
+    wide.frames = 10;
+    std::vector<std::string> widePackets;
+    wide.videoPacket = [&](int64_t, const std::string& bytes) {
+        widePackets.push_back(bytes);
+        return bytes;
+    };
+    WriteClip(dir / "wide.mkv", wide);
+    ClipSpec spec = wide;
+    spec.width = 64;
+    spec.videoPacket = [&](int64_t i, const std::string& bytes) { return i < 6 ? bytes : widePackets.at(static_cast<size_t>(i)); };
+    const auto clip = WriteClip(dir / "sizes.mkv", spec);
+    const std::vector<CpuFrame> frames = DecodeAll(clip);
+    REQUIRE(frames.size() == 10);
+    REQUIRE(frames[5].desc.width == 64);
+    REQUIRE(frames[6].desc.width == 80);
+    REQUIRE(VideoDecoder(clip, VideoDecoder::Probe()).Info().frameCount <= 0);
+    return clip;
+}
+
+// `process` over `dir` with only `stage` on (StubStages; depth without the temporal alignment: its delay would hold the frames back)
+ProcessOptions OnlyStage(const std::filesystem::path& dir, const std::filesystem::path& clip, const std::string& stage) {
+    ProcessOptions o = Options(dir, clip);
+    ApplyParamSpec(o.stages, "depth.stabilize=none");
+    for (auto& st : o.stages) st.enabled = st.name == stage;
+    return o;
+}
+
+struct CliRun {
+    int code = 0;
+    std::string out;  // stdout and stderr (the log)
+};
+CliRun RunCliLogged(const std::vector<std::string>& args, const std::filesystem::path& log) {
+    std::string cmd = "\"\"" DLSSVID_CLI_PATH "\"";
+    for (const auto& a : args) cmd += " \"" + a + "\"";
+    cmd += " > \"" + log.string() + "\" 2>&1\"";
+    CliRun r;
+    r.code = std::system(cmd.c_str());
+    std::ifstream in(log, std::ios::binary);
+    r.out.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    return r;
+}
+
+}  // namespace
+
+// Regression (TASK-0083, found by the review of TC-2): a stage of `process` that failed mid-video - here at a frame of another size -
+// left its pass with a manifest (the PassWriter Finishes while unwinding): unsigned, the frames before the failure. In MKV the next
+// identical run adopted it (legacy), stamped it and encoded a result cut there without a word. Now what the failed run wrote is removed:
+// the run again fails again.
+TEST_CASE("A stage failing mid-video leaves no pass cut there: process on the MKV again fails again, not reuses (regression TASK-0083)",
+          "[integration][process][versions][regression]") {
+    const auto dir = Dir("size_change");
+    const auto clip = SizeChangeClip(dir);
+    for (const std::string stage : {"upscale", "nr", "fg", "depth", "flow"}) {
+        INFO(stage);
+        std::filesystem::create_directories(dir / stage);
+        const ProcessOptions o = OnlyStage(dir / stage, clip, stage);
+        const std::string fails = "process: stage '" + stage + "' failed: ";
+        CHECK_THROWS_WITH(RunProcess(o), ContainsSubstring(fails));
+        CHECK_FALSE(std::filesystem::exists(o.output));
+        for (const auto& pass : StageFamilyPasses(stage)) {
+            INFO(pass);
+            CHECK_FALSE(std::filesystem::exists(o.passesRoot / pass));  // before the fix: an unsigned manifest of the frames before 6
+        }
+        CHECK(Decision(PlanProcess(o), stage).kind == "missing");  // before: reuse (legacy) - «pass predates fingerprints; adopted»
+        CHECK_THROWS_WITH(RunProcess(o), ContainsSubstring(fails));
+        CHECK_FALSE(std::filesystem::exists(o.output));
+        for (const auto& pass : StageFamilyPasses(stage)) CHECK_FALSE(std::filesystem::exists(o.passesRoot / pass));
+    }
+}
+
+// TASK-0083: what a failed stage removes is what its run changed. A signed version it retired first (other settings) stays in the history
+// as it was - the run of those settings fails again, it is not restored; a signed pass it rewrote in place (--force with the same
+// fingerprint: nothing retired first) is removed, never left half-rewritten (as fg's rerun in place, fg-iso-3).
+TEST_CASE("A stage failing mid-video keeps the history and removes a signed pass it rewrote in place (TASK-0083)", "[integration][process][versions]") {
+    const auto dir = Dir("size_change_versions");
+    const auto clip = SizeChangeClip(dir);
+    ProcessOptions o = OnlyStage(dir, clip, "upscale");
+    o.frames = 4;  // before the size change: a signed color_sr of 4 frames (in MKV it stands for the clip, as TC-2's test (2) says)
+    const std::string signedFp = Report(RunProcess(o), "upscale").fingerprint;
+    REQUIRE(Manifest::Load(o.passesRoot / "color_sr").fingerprint == signedFp);
+    const std::string fails = "process: stage 'upscale' failed: upscale: frame size changed mid-stream";
+
+    o.frames = -1;
+    ApplyParamSpec(o.stages, "upscale.scale=3");
+    REQUIRE(Decision(PlanProcess(o), "upscale").retire);
+    CHECK_THROWS_WITH(RunProcess(o), ContainsSubstring(fails));
+    CHECK_FALSE(std::filesystem::exists(o.passesRoot / "color_sr"));
+    const std::vector<PassVersionInfo> versions = ListPassVersions(o.passesRoot, "color_sr");
+    REQUIRE(versions.size() == 1);
+    CHECK_FALSE(versions[0].current);
+    CHECK(versions[0].fingerprint == signedFp);
+    CHECK(versions[0].frames == 4);
+    CHECK(Decision(PlanProcess(o), "upscale").kind == "missing");
+    CHECK_THROWS_WITH(RunProcess(o), ContainsSubstring(fails));
+    CHECK(ListPassVersions(o.passesRoot, "color_sr").size() == 1);
+
+    ApplyParamSpec(o.stages, "upscale.scale=2");
+    o.frames = 4;
+    REQUIRE(Report(RunProcess(o), "upscale").restored == versions[0].id);  // the signed version back in place
+    o.frames = -1;
+    o.forceStages = {"upscale"};
+    const StageDecision forced = Decision(PlanProcess(o), "upscale");
+    REQUIRE(forced.kind == "forced");
+    REQUIRE_FALSE(forced.retire);  // rewritten in place
+    CHECK_THROWS_WITH(RunProcess(o), ContainsSubstring(fails));
+    CHECK_FALSE(std::filesystem::exists(o.passesRoot / "color_sr"));
+    CHECK(ListPassVersions(o.passesRoot, "color_sr").empty());
+    o.forceStages.clear();
+    CHECK(Decision(PlanProcess(o), "upscale").kind == "missing");
+}
+
+// TASK-0083: a standalone stage command failing mid-video - the GUI's «Запустить отдельно» runs them into the project's passes - leaves no
+// pass cut there either (its RunX removes what it wrote, saying so in the log); `process` on that folder fails again at frame 6 instead of
+// adopting the pass of the frames before it whole.
+TEST_CASE("A standalone stage failing mid-video leaves no pass cut there; process on its folder fails again (TASK-0083)",
+          "[integration][cli][process][versions][regression]") {
+    const auto dir = Dir("size_change_standalone");
+    const auto clip = SizeChangeClip(dir);
+    struct Cmd {
+        const char* stage;
+        std::vector<std::string> extra;
+    };
+    const std::vector<Cmd> cmds = {{"upscale", {"--backend", "nis", "--scale", "2"}},
+                                   {"nr", {"--backend", "stub"}},
+                                   {"fg", {"--backend", "blend", "--multiplier", "2"}},
+                                   {"depth", {"--backend", "stub", "--stabilize", "none"}},
+                                   {"flow", {"--backend", "stub", "--hwaccel", "none"}}};
+    for (const Cmd& c : cmds) {
+        INFO(c.stage);
+        const std::string stage = c.stage;
+        const auto root = dir / (stage + "_passes");
+        std::vector<std::string> args{stage, "--warp", "-i", clip.string(), "-o", root.string()};
+        args.insert(args.end(), c.extra.begin(), c.extra.end());
+        const CliRun r = RunCliLogged(args, dir / (stage + ".log"));
+        INFO(r.out);
+        CHECK(r.code != 0);
+        for (const auto& pass : StageFamilyPasses(stage)) {
+            INFO(pass);
+            CHECK_FALSE(std::filesystem::exists(root / pass));
+            CHECK_THAT(r.out, ContainsSubstring(stage + ": " + (root / pass).string() + " removed: cut short by the failure"));
+        }
+        ProcessOptions o = OnlyStage(dir, clip, stage);
+        o.passesRoot = root;
+        o.output = dir / (stage + ".mkv");
+        CHECK_THROWS_WITH(RunProcess(o), ContainsSubstring("process: stage '" + stage + "' failed: "));
+        CHECK_FALSE(std::filesystem::exists(o.output));
+    }
 }

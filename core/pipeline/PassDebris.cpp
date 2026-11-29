@@ -1,5 +1,6 @@
 #include "pipeline/PassDebris.h"
 
+#include "convert/ColorPlan.h"
 #include "passes/Manifest.h"
 #include "pipeline/PassVersions.h"
 #include "util/Log.h"
@@ -66,6 +67,25 @@ std::optional<uint64_t> RemoveRunDebris(const std::filesystem::path& dir, const 
     if (!ec) return bytes;
     Log()->warn("{}: cannot remove the partial {} {}: {}", who, dir.filename().string(), dir.string(), ec.message());
     return std::nullopt;
+}
+
+void RemoveFailedRunDebris(const char* stage, const std::vector<PassFolderBefore>& before, const std::exception_ptr& failure) noexcept {
+    const char* why = "cut short by the failure";
+    try {
+        if (failure) std::rethrow_exception(failure);
+    } catch (const ColourClassChanged&) {
+        why = "cut at a frame of another colour class";
+    } catch (...) {
+    }
+    for (const PassFolderBefore& b : before) {
+        try {
+            if (ChangedByRun(b) && RemoveRunDebris(b.dir, stage)) Log()->info("{}: {} removed: {}", stage, b.dir.string(), why);
+        } catch (const std::exception& e) {  // the folder stays as the run left it: the failure is what the caller reports
+            Log()->warn("{}: cannot check {} after the failure: {}", stage, b.dir.string(), e.what());
+        } catch (...) {
+            Log()->warn("{}: cannot check {} after the failure", stage, b.dir.string());
+        }
+    }
 }
 
 }  // namespace dlssvid

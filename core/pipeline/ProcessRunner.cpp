@@ -1937,7 +1937,9 @@ ProcessResult RunProcess(const ProcessOptions& options) {
                 fgColorDir = o.colorDir;
                 const auto sceneInput = d.inputs.find(kScenesPass);
                 // What is on disk before the run: after a failure, the debris of this run is removed, while a signed version
-                // the run did not touch (an in-place completion that died early) stays current.
+                // the run did not touch (an in-place completion that died early) stays current. RunFg removes what it changed itself
+                // (WithoutRunDebris, as every stage of the loop - TASK-0083); this rule is for the fg process that dies without
+                // unwinding (no manifest written, frames of a rerun in place) and an unsigned pass in place.
                 const std::filesystem::path fgDir = root / "color_fg";
                 const std::optional<std::filesystem::file_time_type> manifestBefore = ManifestTimeOf(fgDir);
                 std::optional<std::string> failure;
@@ -2035,6 +2037,8 @@ ProcessResult RunProcess(const ProcessOptions& options) {
                 fgSkipped = rep.status == "failed" || rep.status == "disabled";
             }
         } catch (const std::exception& e) {
+            // what the stage wrote of its passes is gone already (its RunX: WithoutRunDebris, TASK-0083) - a pass cut at the failure
+            // would be adopted by the next run in MKV, with no frame count to find it short by
             Throw("process: stage '" + name + "' failed: " + e.what());
         }
         rep.seconds = Seconds(t0);
