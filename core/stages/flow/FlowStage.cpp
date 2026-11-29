@@ -7,6 +7,7 @@
 #include "gpu/D3D12Device.h"
 #include "gpu/GpuFrameCache.h"
 #include "io/VideoDecoder.h"
+#include "pipeline/PassDebris.h"
 #include "pipeline/Pipeline.h"
 #include "stages/StageColour.h"
 #include "stages/flow/StubFlowEstimator.h"
@@ -298,7 +299,7 @@ FlowRunResult RunFlow(VideoDecoder& decoder, D3D12Device& device, FlowStageOptio
     std::vector<std::filesystem::path> dirs;  // the folders the run writes (FlowStage::RawDir / DlssDir)
     if (!options.outputDir.empty()) dirs.push_back(options.outputDir / "mv_raw");
     if (!options.outputDir.empty() && options.writeDlss) dirs.push_back(options.outputDir / "mv_dlss");
-    return WithoutClassChangeDebris("flow", dirs, [&] { return RunFlowWriting(decoder, device, std::move(options), maxFrames, progress); });
+    return WithoutRunDebris("flow", dirs, [&] { return RunFlowWriting(decoder, device, std::move(options), maxFrames, progress); });
 }
 
 }  // namespace dlssvid

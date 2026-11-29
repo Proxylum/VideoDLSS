@@ -115,8 +115,8 @@ bool FlowTakesGpuFrames(const ColorPlan& plan, bool hwaccel);
 // fingerprint stays, the guide token of the label tells the domain.
 void ApplyGuideColour(FlowStageOptions& options, const ColorPlan& plan);
 // RunFlow fills color, the estimator's input, fps and sourceFormat from the decoder's source (process, the standalone command and the GUI's
-// stage run alike) and stops at the first frame of another colour class than the plan's (RequireOneColourClass, ColourClassChanged) with
-// what it wrote of mv_raw / mv_dlss removed (WithoutClassChangeDebris, stages/StageColour.h).
+// stage run alike) and stops at the first frame of another colour class than the plan's (RequireOneColourClass, ColourClassChanged); that
+// or any other failure leaves no mv_raw / mv_dlss cut at it: what the run wrote of them is removed (WithoutRunDebris, pipeline/PassDebris.h).
 FlowRunResult RunFlow(VideoDecoder& decoder, D3D12Device& device, FlowStageOptions options, int64_t maxFrames = -1,
                       const std::function<void(int64_t)>& progress = {});
 

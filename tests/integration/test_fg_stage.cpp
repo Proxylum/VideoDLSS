@@ -9,12 +9,14 @@
 
 #include <cmath>
 #include <filesystem>
+#include <stdexcept>
 
 #include "TestClips.h"
 #include "convert/ColorConvert.h"
 #include "gpu/D3D12Device.h"
 #include "io/VideoDecoder.h"
 #include "passes/ImageMetrics.h"
+#include "passes/Manifest.h"
 #include "passes/PassSequence.h"
 #include "passes/ScenesPass.h"
 #include "pipeline/Pipeline.h"
@@ -99,6 +101,50 @@ TEST_CASE("FgStage with the blend baseline on WARP: x2 frames, doubled fps, mani
     CHECK(DecodeAll(dir / "fg.mkv").size() == 9);
     VideoDecoder vd(dir / "fg.mkv");
     CHECK(vd.Info().frameRate.num == spec.fpsNum * 2 * vd.Info().frameRate.den / spec.fpsDen);
+}
+
+// TASK-0083: a failure of RunFg before color_fg is complete removes what it wrote (WithoutRunDebris); one after it - once `onWritten` has
+// it, where the fg process of `process` says its result before the backend is released (DLSS-G waits for the device there) - leaves the
+// complete pass: the runner keeps a complete color_fg on the exit code of a process that failed after its result (audit fg-2).
+TEST_CASE("RunFg: a failure after color_fg is complete leaves it, one before removes what was written (TASK-0083)", "[integration][fg][regression]") {
+    ClipSpec spec;
+    spec.frames = 4;
+    spec.width = 48;
+    spec.height = 32;
+    const auto dir = Dir("after_written");
+    const auto clip = WriteClip(dir / "clip.mkv", spec);
+    D3D12Device dev({true, false});
+    FgStageOptions o;
+    o.backend = "blend";
+    o.multiplier = 2;
+    o.outputDir = dir / "passes";
+    o.sourceFile = "clip.mkv";
+    {
+        VideoDecoder dec(clip);
+        bool written = false;
+        CHECK_THROWS_WITH(RunFg(dec, dev, o, -1, {}, nlohmann::json::object(),
+                                [&](const FgRunResult& r) {
+                                    written = Manifest::Exists(r.outDir);
+                                    throw std::runtime_error("the result line could not be written");
+                                }),
+                          Catch::Matchers::ContainsSubstring("the result line could not be written"));
+        CHECK(written);
+    }
+    REQUIRE(Manifest::Exists(o.outputDir / "color_fg"));
+    CHECK(PassReader::Open(o.outputDir / "color_fg").Man().frameCount == FgFrameCount(4, 2));
+    std::filesystem::remove_all(o.outputDir / "color_fg");
+    {
+        VideoDecoder dec(clip);
+        int64_t seen = 0;
+        CHECK_THROWS_WITH(RunFg(dec, dev, o, -1,
+                                [&](int64_t n) {
+                                    seen = n;
+                                    if (n == 3) throw std::runtime_error("stopped at frame 3");
+                                }),
+                          Catch::Matchers::ContainsSubstring("stopped at frame 3"));
+        CHECK(seen == 3);
+    }
+    CHECK_FALSE(std::filesystem::exists(o.outputDir / "color_fg"));  // what was written before frame 3 is gone: no pass cut there
 }
 
 // The colour pass in EXR half and in PNG16 (TASK-0042: PNG16 was written as 0 / 1 of 65535 and the real frames were
