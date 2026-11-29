@@ -43,15 +43,18 @@ int CmdScenes(const ScenesCommands::Args& a) {
     // (a decoder with a software path refuses nothing: its history is not listed here - FindSceneScores lists it below)
     if (decodes && decoder.Info().hardwareOnly && (a.reanalyze || ListPassVersions(a.output, kScenesPass).empty())) decoder.RequireDecodable();
     const auto& info = decoder.Info();
+    // one plan for the check and the label: the label of every way (decoded, re-derived from stored scores, off) carries the guide token
+    const ColorPlan plan = ResolveColor(info);
     // TASK-0079: a colour this version cannot read for the scores - refused before the hash, the pass on disk kept where it is
-    if (decodes) RequireColour(ResolveColor(info), ColourUse::Process, "scenes: " + a.input);
+    if (decodes) RequireColour(plan, ColourUse::Process, "scenes: " + a.input);
     ScenesStageOptions o;
     o.threshold = a.threshold;
     o.backend = a.backend;
     o.outputDir = a.output;
     o.sourceFile = std::filesystem::path(a.input).filename().string();
     o.sourceHash = "sha256:" + Sha256File(a.input);
-    o.sourceFormat = SourceFormatLabel(info.decoded, info.orientation);  // as process labels it (TASK-0072: "+r90" for a turned source)
+    // as process labels it (TASK-0072: "+r90" for a turned source; TASK-0082: "+g.pq.sdr1" for a PQ source - the scores of its SDR picture)
+    o.sourceFormat = SourceFormatLabel(info.decoded, info.orientation, plan.GuideToken());
     const int64_t needed = a.frames > 0 ? a.frames : 0;
     std::optional<ScenesSource> scores;
     if (!a.reanalyze) scores = FindSceneScores(a.output, o.sourceHash, o.sourceFormat, needed);

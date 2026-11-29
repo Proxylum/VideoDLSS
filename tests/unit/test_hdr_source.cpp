@@ -8,6 +8,7 @@
 
 #include "convert/ColorPlan.h"
 #include "io/SourceColor.h"
+#include "stages/flow/FlowStage.h"
 
 using namespace dlssvid;
 
@@ -1013,4 +1014,63 @@ TEST_CASE("A class change stops processing of a non-legacy source only", "[hdr]"
     toPq.to = SourceClass::Pq;
     toPq.tags = Tags(9, 9, 16);
     CHECK_NOTHROW(RequireOneColourClass(toPq, legacy, "upscale: a.mkv"));
+}
+
+// U20 (tc-plan §7.2, TASK-0082): the flow of a source off the SDR path reads its guide colour from the host frames - no GPU frame asked of
+// the decoder (NVDEC's NV12 frames are the codes, not the SDR picture) and OFA opened for ABGR8 ("abgr": the spelling its config parses;
+// its manifest says "abgr8"). Each half is checked on its own: with either one alone the manifest still says "abgr8" (OFA falls back to
+// ABGR without GPU frames and ignores them when opened for ABGR), so a GPU test sees only both dropped. The SDR path is as before.
+TEST_CASE("Flow of a non-legacy source opens OFA in ABGR8 and takes no GPU frames", "[hdr][flow]") {
+    VideoStreamInfo info;
+    info.width = 1920;
+    info.height = info.codedHeight = 1080;
+    auto planOf = [&](const RawTags& t) {
+        ColourLayers in;
+        in.stream = in.container = t;
+        info.color = SourceColorOf(in, "420", "hevc");
+        return ResolveColor(info);
+    };
+    // what the flow options hold after the fill: OFA's keys of the command or the project stay as they were
+    auto applied = [](const ColorPlan& plan) {
+        FlowStageOptions o;
+        o.estimator.extra["perf_level"] = "medium";
+        o.estimator.extra["grid"] = 2;
+        ApplyGuideColour(o, plan);
+        return o;
+    };
+    const nlohmann::json userKeys = {{"perf_level", "medium"}, {"grid", 2}};
+    nlohmann::json abgrKeys = userKeys;
+    abgrKeys["input"] = "abgr";
+
+    const ColorPlan pq = planOf(Tags(9, 9, 16));
+    REQUIRE_FALSE(pq.legacy);
+    CHECK_FALSE(FlowTakesGpuFrames(pq, true));
+    CHECK_FALSE(FlowTakesGpuFrames(pq, false));
+    const FlowStageOptions pqFlow = applied(pq);
+    CHECK(pqFlow.color == pq.Guide());
+    CHECK(pqFlow.color.convert == Convert::HdrToSdr1);  // the SDR picture, not the PQ codes
+    CHECK(pqFlow.estimator.extra == abgrKeys);
+
+    // wide gamut: codes under its tags, no conversion - still off the SDR path (its own guide token): ABGR8 as well
+    const ColorPlan wide = planOf(Tags(9, 9, 1));
+    REQUIRE_FALSE(wide.legacy);
+    CHECK_FALSE(FlowTakesGpuFrames(wide, true));
+    const FlowStageOptions wideFlow = applied(wide);
+    CHECK(wideFlow.color == (ColorInfo{ColorMatrix::Bt2020, ColorRange::Limited}));
+    CHECK(wideFlow.estimator.extra == abgrKeys);
+
+    // a stopped source (ICtCp): no guide colour at all
+    const ColorPlan ictcp = planOf(Tags(14, 9, 16));
+    REQUIRE(ictcp.process == ColourStop::Matrix);
+    CHECK_FALSE(FlowTakesGpuFrames(ictcp, true));
+    CHECK_THROWS_AS(applied(ictcp), ColourUnsupported);
+
+    // SDR: NVDEC frames whenever the decoder hands them out, the decode matrix of before, OFA's input left to OFA (NV12)
+    const ColorPlan sdr = planOf(Tags(1, 1, 1));
+    REQUIRE(sdr.legacy);
+    CHECK(FlowTakesGpuFrames(sdr, true));
+    CHECK_FALSE(FlowTakesGpuFrames(sdr, false));
+    const FlowStageOptions sdrFlow = applied(sdr);
+    CHECK(sdrFlow.color == ColorInfoFromStream(info));
+    CHECK(sdrFlow.estimator.extra == userKeys);
 }

@@ -908,7 +908,7 @@ int main(int argc, char** argv) {
     flow->add_option("-o,--output", fa.output, "pass root folder (writes mv_raw/ and mv_dlss/)")->required();
     flow->add_option("--backend", fa.backend, "ofa | searaft | stub")->default_val("ofa");
     flow->add_option("--model", fa.model, "registry model id (searaft)");
-    flow->add_option("--hwaccel", fa.hwaccel, "decoder: cuda (NVDEC frames feed OFA directly) | none (AV1 always decodes on NVDEC: this build has no software AV1 decoder)")->default_val("cuda");
+    flow->add_option("--hwaccel", fa.hwaccel, "decoder: cuda (NVDEC frames feed OFA directly - an SDR source's; HDR, wide-gamut and log frames go to OFA as ABGR8 in their guide colour) | none (AV1 always decodes on NVDEC: this build has no software AV1 decoder)")->default_val("cuda");
     flow->add_option("--max-res,--max_res", fa.maxRes, "searaft: model input cap on the shorter side")->default_val(720);
     flow->add_flag("--fp32", fa.fp32, "searaft: fp32 engine");
     flow->add_option("--frames", fa.frames, "process at most N frames")->default_val(-1);

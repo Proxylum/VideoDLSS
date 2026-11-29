@@ -10,6 +10,7 @@
 #include "gpu/GpuFrameCache.h"
 #include "io/VideoDecoder.h"
 #include "pipeline/Pipeline.h"
+#include "stages/StageColour.h"
 #include "stages/depth/DepthPreprocess.h"
 #include "stages/depth/StubDepthEstimator.h"
 #include "stages/depth/TrtDepthEstimator.h"
@@ -286,7 +287,11 @@ void DepthStage::Shutdown() {
 
 DepthRunResult RunDepth(VideoDecoder& decoder, D3D12Device& device, DepthStageOptions options, int64_t maxFrames, const std::function<void(int64_t)>& progress) {
     const auto& info = decoder.Info();
-    options.color = ResolveColor(info).Guide();
+    // TC-2: the guide colour (an HDR source as SDR BT.709 from HDR) and the label with its guide token - process, the standalone command
+    // and the GUI's stage run alike (process stamps its own label over it)
+    const ColorPlan plan = ResolveColor(info);
+    options.color = plan.Guide();
+    options.sourceFormat = StageSourceFormat(info, plan.GuideToken());
     options.fps = info.frameRate;
     Pipeline pipeline(device, 4);
     auto stage = std::make_unique<DepthStage>(options);
@@ -297,6 +302,7 @@ DepthRunResult RunDepth(VideoDecoder& decoder, D3D12Device& device, DepthStageOp
     int64_t n = 0;
     while (maxFrames < 0 || n < maxFrames) {
         if (!decoder.NextFrame(frame)) break;
+        RequireOneColourClass(decoder, plan, "depth");  // TC-2: a frame of another class is not read with this plan's colour
         GpuFrameCache::Slot& slot = pipeline.Cache().Acquire(frame.index, frame.desc);
         (void)slot;
         pipeline.ProcessFrame(frame);

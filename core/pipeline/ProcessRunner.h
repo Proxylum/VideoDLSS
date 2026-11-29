@@ -127,7 +127,8 @@ struct StageDecision {
     nlohmann::json diff = nlohmann::json::object();  // {"params": {key: [old, new]}, "inputs": [pass...], "tool": {field: [old, new]}}
     std::string fingerprint;                         // the pass this run needs ("sha256:<hex>")
     std::string sourceFormat;                        // the decoded source layout the fingerprint stands for ("yuv444p10", "yuv420p+r90" for a
-                                                     // source shown turned: SourceFormatLabel, PassFingerprint.h)
+                                                     // source shown turned: SourceFormatLabel, PassFingerprint.h), with the colour token
+                                                     // of the stage's role (TC-2: "yuv420p10+c.pq.sdr1", a guide's "+g.pq.sdr1")
     bool current = false;                            // a pass folder with a manifest is on disk
     std::string currentFingerprint;                  // its fingerprint (empty for a legacy pass)
     std::string version;                             // restore: the history id that becomes current

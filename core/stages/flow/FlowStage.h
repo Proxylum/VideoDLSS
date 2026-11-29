@@ -33,7 +33,7 @@ struct FlowStageOptions {
     Rational fps;
     std::string sourceFile, sourceHash;
     // TASK-0082 (HDR step TC-2): the label of the source with its guide colour token (SourceFormatLabel) for both manifests - empty (an SDR
-    // source, `process`, which stamps its own): none written
+    // source): none written. RunFlow fills it; `process` stamps its own over it
     std::string sourceFormat;
     bool uploadToGpu = true;
     bool computeWarpPsnr = true;
@@ -104,6 +104,17 @@ struct FlowRunResult {
 };
 class VideoDecoder;
 class D3D12Device;
+class ColorPlan;
+// TASK-0082 (HDR step TC-2): OFA reads NVDEC's NV12 frames as they are - the codes. Off the SDR path the guide colour is not the codes (an
+// HDR source reads as SDR BT.709 from HDR, Guide()), so the flow takes the host frames in it: no GPU frames, OFA opened for ABGR8.
+// Whether RunFlow asks the decoder for GPU frames: `hwaccel` (UsingHwAccel) on the SDR path, as before; never off it.
+bool FlowTakesGpuFrames(const ColorPlan& plan, bool hwaccel);
+// The colour of the flow from the source's plan: `color` = Guide() (throws ColourUnsupported for a source whose processing stops); off the
+// SDR path also estimator.extra["input"] = "abgr" (OFA's config spelling; its manifest says "abgr8"). Not a user's parameter: the
+// fingerprint stays, the guide token of the label tells the domain.
+void ApplyGuideColour(FlowStageOptions& options, const ColorPlan& plan);
+// RunFlow fills color, the estimator's input, fps and sourceFormat from the decoder's source (process, the standalone command and the GUI's
+// stage run alike) and stops at the first frame of another colour class than the plan's (RequireOneColourClass).
 FlowRunResult RunFlow(VideoDecoder& decoder, D3D12Device& device, FlowStageOptions options, int64_t maxFrames = -1,
                       const std::function<void(int64_t)>& progress = {});
 

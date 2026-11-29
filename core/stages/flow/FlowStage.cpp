@@ -8,6 +8,7 @@
 #include "gpu/GpuFrameCache.h"
 #include "io/VideoDecoder.h"
 #include "pipeline/Pipeline.h"
+#include "stages/StageColour.h"
 #include "stages/flow/StubFlowEstimator.h"
 #include "util/Error.h"
 #include "util/Log.h"
@@ -251,9 +252,18 @@ void FlowStage::Shutdown() {
     initialized_ = false;
 }
 
+bool FlowTakesGpuFrames(const ColorPlan& plan, bool hwaccel) { return plan.legacy && hwaccel; }
+
+void ApplyGuideColour(FlowStageOptions& options, const ColorPlan& plan) {
+    options.color = plan.Guide();
+    if (!plan.legacy) options.estimator.extra["input"] = "abgr";  // OfaFlowEstimator::Init's spelling
+}
+
 FlowRunResult RunFlow(VideoDecoder& decoder, D3D12Device& device, FlowStageOptions options, int64_t maxFrames, const std::function<void(int64_t)>& progress) {
     const auto& info = decoder.Info();
-    options.color = ResolveColor(info).Guide();
+    const ColorPlan plan = ResolveColor(info);
+    ApplyGuideColour(options, plan);  // TC-2: process, the standalone command and the GUI's stage run alike
+    options.sourceFormat = StageSourceFormat(info, plan.GuideToken());
     options.fps = info.frameRate;
     Pipeline pipeline(device, 4);
     auto stage = std::make_unique<FlowStage>(options);
@@ -263,9 +273,10 @@ FlowRunResult RunFlow(VideoDecoder& decoder, D3D12Device& device, FlowStageOptio
     CpuFrame frame;
     GpuFrame gpu;
     int64_t n = 0;
-    const bool wantGpu = decoder.UsingHwAccel();
+    const bool wantGpu = FlowTakesGpuFrames(plan, decoder.UsingHwAccel());
     while (maxFrames < 0 || n < maxFrames) {
         if (!decoder.NextFrame(frame, wantGpu ? &gpu : nullptr, true)) break;
+        RequireOneColourClass(decoder, plan, "flow");  // TC-2: a frame of another class is not read with this plan's colour
         pipeline.Cache().Acquire(frame.index, frame.desc);
         pipeline.ProcessFrame(frame, wantGpu && gpu.Valid() ? &gpu : nullptr);
         ++n;

@@ -2,30 +2,44 @@
 // helpers its tests build their sources from and read their results with (TestClips.h; the reference light: HdrReference.h): exact codes
 // in, the same codes out, the tags and records as given - before any test reads the product's numbers off them. CPU cases on FFV1 / ProRes.
 // Then the colour stages (upscale, nr, fg) on WARP: their passes and previews, what colour pass they read, NR's input curve, the colour
-// token the fg child checks.
+// token the fg child checks. Then the guides (depth, flow, scenes): the SDR picture they read, the labels of the standalone commands and
+// of `dlssvid scenes` that `process` reuses, the stop at a frame of another class.
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "HdrReference.h"
 #include "TestClips.h"
+#include "convert/ColorConvert.h"
+#include "convert/ColorPlan.h"
+#include "convert/SceneCut.h"
 #include "gpu/D3D12Device.h"
 #include "io/VideoDecoder.h"
 #include "passes/Manifest.h"
 #include "passes/PassSequence.h"
+#include "passes/ScenesPass.h"
+#include "pipeline/ProcessRunner.h"
 #include "pipeline/SettingsNote.h"
+#include "stages/depth/DepthStage.h"
 #include "stages/fg/FgStage.h"
+#include "stages/flow/FlowStage.h"
 #include "stages/nr/NrStage.h"
+#include "stages/scenes/ScenesStage.h"
 #include "util/Error.h"
+#include "util/Sha256.h"
 #include "util/Subprocess.h"
 
 using namespace dlssvid;
@@ -77,6 +91,43 @@ constexpr YuvCodes kRed2020{294, 387, 960};
 // codes within `tol` of each other, each of Y', Cb and Cr
 bool Near(const YuvCodes& a, const YuvCodes& b, int tol) {
     return std::abs(a.y - b.y) <= tol && std::abs(a.cb - b.cb) <= tol && std::abs(a.cr - b.cr) <= tol;
+}
+
+// I10 / I11: PQ greys (10-bit narrow range, Cb = Cr = 512) cut at frames 2, 4 and 6. The cut at 2 (50 -> 203 nits) is small in the codes
+// and large in the SDR picture; the other two are cuts in both; every other step is small in both - each score clear of 0.24 (the
+// thumbnail's grey table maps Y' alone: its scores are the SDR render's on greys only, tc-plan R7)
+constexpr int kPqCutLevels[] = {450, 460, 573, 580, 200, 200, 723, 715};
+const std::vector<int64_t> kPqCuts = {2, 4, 6};
+std::filesystem::path PqCutsClip(const std::filesystem::path& path) {
+    ClipSpec spec = PqFfv1Spec();
+    spec.frames = static_cast<int>(std::size(kPqCutLevels));
+    return WriteFlatClipWith(path, spec, [](int64_t i) { return FlatPicture{YuvCodes{kPqCutLevels[i], 512, 512}, {}}; });
+}
+
+// `process` over `root` with only the stages `on`: the test backends (depth / flow stub, upscale bicubic), WARP, FFV1
+ProcessOptions OnlyStages(const std::filesystem::path& clip, const std::filesystem::path& root, const std::vector<std::string>& on) {
+    ProcessOptions o;
+    o.input = clip;
+    o.output = root.parent_path() / (root.filename().string() + ".mkv");
+    o.passesRoot = root;
+    o.stages = DefaultProcessStages();
+    for (const char* spec : {"depth.backend=stub", "flow.backend=stub", "upscale.backend=bicubic"}) ApplyParamSpec(o.stages, spec);
+    for (auto& st : o.stages) st.enabled = std::find(on.begin(), on.end(), st.name) != on.end();
+    o.codec = "ffv1";
+    o.warp = true;
+    return o;
+}
+
+const StageDecision& Decision(const ProcessPlan& p, const std::string& name) {
+    for (const auto& d : p.stages)
+        if (d.name == name) return d;
+    throw std::runtime_error("no decision for " + name);
+}
+
+const ProcessStageReport& Report(const ProcessResult& r, const std::string& name) {
+    for (const auto& st : r.stages)
+        if (st.name == name) return st;
+    throw std::runtime_error("no report for " + name);
 }
 
 }  // namespace
@@ -398,7 +449,8 @@ TEST_CASE("NR with input transfer PQ on a PQ clip applies no curve and says so i
 }
 
 // I33 (tc-plan §7.2, D24): `process` stamps color_fg with its label while the fg child reads the frames' colour by its own first look -
-// the child refuses a colour token of the label its reading does not give (an absent label is an SDR one), before it reads a frame.
+// the child refuses a colour token of the label its reading does not give (an absent label is an SDR one), before it reads a frame. The
+// runner's own child gets the label of fg's role (c.pq.sdr1) and runs.
 TEST_CASE("fg --as-stage refuses a planned colour token its own reading does not give", "[integration][hdr][sdr1][cli][fg]") {
     const auto dir = Dir("fg_as_stage");
     const auto pq = PqFfv1(dir, "pq.mkv");
@@ -429,4 +481,290 @@ TEST_CASE("fg --as-stage refuses a planned colour token its own reading does not
     CHECK(RunCli({"fg", "--as-stage", "--warp", "-i", sdr.string(), "-o", (dir / "sdr_ok").string(), "--no-auto", "--params-json", R"({"backend":"blend"})",
                   "--source-format", "yuv420p10"}) == 0);
     CHECK(Manifest::Load(dir / "sdr_ok" / "color_fg").sourceFormat.empty());
+
+    // the runner's own child (process with fg in its own process, as the CLI and the GUI run it): the label it passes carries the colour
+    // token of fg's role, so the child reads on and color_fg is stamped with it
+    ProcessOptions o = OnlyStages(pq, dir / "process", {"fg"});
+    ApplyParamSpec(o.stages, "fg.backend=blend");
+    ApplyParamSpec(o.stages, "fg.multiplier=2");
+    o.fgExecutable = DLSSVID_CLI_PATH;
+    const ProcessResult r = RunProcess(o);
+    const ProcessStageReport& fg = Report(r, "fg");
+    INFO(fg.reason);
+    CHECK(fg.status == "ran");
+    CHECK(fg.details.value("isolated", false));
+    CHECK(Manifest::Load(o.passesRoot / "color_fg").sourceFormat == "yuv420p10+c.pq.sdr1");
 }
+
+// ---- the guides (depth, flow, scenes): the SDR picture, the labels, one class ----
+
+// I26 (tc-plan §7.2): depth reads a PQ source's SDR proxy (Guide()), the picture its models were trained on - the stub's depth is
+// 1 + 4 * luminance: 4.616 at the 203-nit grey's V' 0.90390; the PQ codes read as they are would give 1 + 4 * (573 - 64) / 876 = 3.32.
+// Both manifests carry the guide token (D23: RunDepth labels them, whoever calls it).
+TEST_CASE("Depth on a PQ clip reads the SDR proxy", "[integration][hdr][sdr1][depth]") {
+    const auto dir = Dir("depth_proxy");
+    const auto clip = WriteFlatClip(dir / "pq.mkv", PqFfv1Spec(), FlatPicture{kGrey573, {}});
+    VideoDecoder dec(clip);
+    D3D12Device dev({true, false});
+    DepthStageOptions o;
+    o.backend = "stub";
+    o.outputDir = dir / "passes";
+    o.sourceFile = "pq.mkv";
+    const DepthRunResult r = RunDepth(dec, dev, o);
+    REQUIRE(r.stats.frames == 4);
+    const PassReader raw = PassReader::Open(r.rawDir);
+    for (const int64_t i : {int64_t{0}, int64_t{3}}) {
+        const PassImage d = raw.ReadFrame(i);
+        for (const auto& [x, y] : {std::pair{0u, 0u}, std::pair{32u, 24u}, std::pair{63u, 47u}}) {
+            INFO("frame " << i << " at " << x << "," << y);
+            CHECK(d.Get(x, y, 0) == Catch::Approx(4.616).margin(0.01));
+        }
+    }
+    CHECK(raw.Man().sourceFormat == "yuv420p10+g.pq.sdr1");
+    CHECK(Manifest::Load(r.dlssDir).sourceFormat == "yuv420p10+g.pq.sdr1");
+}
+
+// I11 (tc-plan §7.2): the scene cuts of a PQ clip are judged on its SDR picture - the cuts and the scores of its SDR render (the frames
+// the stages read, Colour(), written as SDR codes). Precondition: the cut at frame 2 scores under the threshold on the PQ codes and over
+// it after the grey table, so a reading of the codes would miss it.
+TEST_CASE("Scene cuts of a PQ clip are those of its SDR render", "[integration][hdr][sdr1][scenes]") {
+    const auto dir = Dir("scenes_render");
+    const auto clip = PqCutsClip(dir / "pq.mkv");
+    const std::vector<CpuFrame> pqFrames = DecodeAll(clip);
+    REQUIRE(pqFrames.size() == std::size(kPqCutLevels));
+    VideoDecoder probe(clip);
+    const ColorPlan plan = ResolveColor(probe.Info());
+    REQUIRE(plan.FromHdr());
+    // the SDR render: each frame's grey as the colour stages read it, back into 10-bit narrow-range codes
+    std::vector<int> sdrLevels;
+    for (const CpuFrame& f : pqFrames) {
+        const PassImage rgb = YuvToRgb(f, plan.Colour(), PixelType::F32);
+        sdrLevels.push_back(static_cast<int>(std::lround(64.0 + 876.0 * rgb.Get(8, 8, 1))));
+    }
+    CHECK(std::abs(sdrLevels[2] - 856) <= 1);  // the 203-nit grey: Y'10 856 (tc-plan §6)
+    const ClipSpec sdrSpec = Small("ffv1", "yuv420p10le", static_cast<int>(sdrLevels.size()));
+    const auto sdrClip =
+        WriteFlatClipWith(dir / "sdr_render.mkv", sdrSpec, [&](int64_t i) { return FlatPicture{YuvCodes{sdrLevels[static_cast<size_t>(i)], 512, 512}, {}}; });
+    VideoDecoder sdrProbe(sdrClip);
+    REQUIRE(ResolveColor(sdrProbe.Info()).legacy);
+
+    // the scores frame by frame: the PQ clip by its guide colour = the render by its SDR reading; the codes read as they are miss frame 2
+    const std::vector<CpuFrame> sdrFrames = DecodeAll(sdrClip);
+    REQUIRE(sdrFrames.size() == pqFrames.size());
+    SceneCutDetector guide(plan.Guide()), codes(plan.View()), render(ColorInfoFromStream(sdrProbe.Info()));
+    for (size_t i = 0; i < pqFrames.size(); ++i) {
+        const double g = guide.Score(pqFrames[i]), c = codes.Score(pqFrames[i]), s = render.Score(sdrFrames[i]);
+        INFO("frame " << i << ": guide " << g << ", codes " << c << ", render " << s << " (SDR level " << sdrLevels[i] << ")");
+        CHECK(std::fabs(g - s) <= 2e-3);
+        const bool cut = std::find(kPqCuts.begin(), kPqCuts.end(), static_cast<int64_t>(i)) != kPqCuts.end();
+        if (cut) CHECK(g > 0.3);
+        else CHECK(g < 0.1);
+        if (i == 2) CHECK(c < 0.2);  // the precondition: on the codes this cut is no cut
+    }
+
+    // the stage itself: the same three cuts for the clip and its render
+    auto cutsOf = [&](const std::filesystem::path& file, const char* root) {
+        VideoDecoder dec(file);
+        ScenesStageOptions o;
+        o.outputDir = dir / root;
+        o.sourceFile = file.filename().string();
+        o.sourceHash = "sha256:" + Sha256File(file);
+        return AnalyseScenes(dec, o).list.cuts;
+    };
+    CHECK(cutsOf(clip, "pq") == kPqCuts);
+    CHECK(cutsOf(sdrClip, "sdr") == kPqCuts);
+}
+
+// I10 (tc-plan §7.2): `dlssvid scenes` labels a PQ clip's list with the guide token, as `process` does - the plan adopts it, a new
+// threshold goes over its stored scores, the run re-derives them without decoding. Threshold 0 (no decoding) carries the token as well.
+TEST_CASE("dlssvid scenes then process reuses the scores of a PQ source", "[integration][hdr][sdr1][cli][scenes]") {
+    const auto dir = Dir("scenes_cli");
+    const auto clip = PqCutsClip(dir / "pq.mkv");
+    const auto root = dir / "passes";
+    {
+        const CliRun r = RunAll({"scenes", "-i", clip.string(), "-o", root.string()}, dir / "scenes.log");
+        INFO(r.out);
+        REQUIRE(r.code == 0);
+    }
+    const Manifest m = Manifest::Load(root / kScenesPass);
+    CHECK(m.sourceFormat == "yuv420p10+g.pq.sdr1");
+    CHECK(m.stageParams.at("analysis").at("source_format") == "yuv420p10+g.pq.sdr1");
+    const auto list = ReadSceneList(root / kScenesPass, "");
+    REQUIRE(list);
+    CHECK(list->cuts == kPqCuts);
+
+    ProcessOptions o = OnlyStages(clip, root, {"scenes"});
+    o.encode = false;
+    const ProcessPlan plan = PlanProcess(o);
+    const StageDecision& adopted = Decision(plan, "scenes");
+    INFO(adopted.kind << ": " << adopted.detail);
+    CHECK(adopted.action == "reuse");
+    CHECK(adopted.sourceFormat == "yuv420p10+g.pq.sdr1");
+    CHECK(adopted.sceneCuts.cuts == kPqCuts);
+    // 0.24 -> 0.3: over the stored scores of the SDR picture - the same cuts, no decoding
+    ApplyParamSpec(o.stages, "scenes.threshold=0.3");
+    const ProcessPlan plan2 = PlanProcess(o);
+    const StageDecision& rederive = Decision(plan2, "scenes");
+    CHECK(rederive.action == "run");
+    CHECK(rederive.sceneCuts.rederive);
+    const ProcessResult run = RunProcess(o);
+    CHECK(Report(run, "scenes").details.value("rederived", false));
+    CHECK(ReadSceneList(root / kScenesPass, "")->cuts == kPqCuts);
+    CHECK(Manifest::Load(root / kScenesPass).sourceFormat == "yuv420p10+g.pq.sdr1");
+    // the scores process analyses itself (forced: decoded again) are stored under the same label: the next threshold goes over them
+    o.forceStages = {"scenes"};
+    const ProcessResult analysed = RunProcess(o);
+    CHECK_FALSE(Report(analysed, "scenes").details.value("rederived", true));
+    CHECK(Manifest::Load(root / kScenesPass).stageParams.at("analysis").at("source_format") == "yuv420p10+g.pq.sdr1");
+    o.forceStages.clear();
+    ApplyParamSpec(o.stages, "scenes.threshold=0.26");
+    const ProcessPlan plan3 = PlanProcess(o);
+    CHECK(Decision(plan3, "scenes").sceneCuts.rederive);
+
+    // threshold 0: the pass written off without decoding is labelled by the same plan
+    const auto off = dir / "off";
+    REQUIRE(RunCli({"scenes", "-i", clip.string(), "-o", off.string(), "--threshold", "0"}) == 0);
+    CHECK(Manifest::Load(off / kScenesPass).sourceFormat == "yuv420p10+g.pq.sdr1");
+}
+
+// I32 (tc-plan §7.2, D23): a standalone stage command labels the passes of a source off the SDR path with its role's token - depth and
+// flow the guide's, upscale the colour's - so `process` adopts them as its own; an SDR source's manifests are as before, without
+// `source.format`.
+TEST_CASE("A standalone stage command labels its pass of a non-SDR source only", "[integration][hdr][sdr1][cli]") {
+    const auto dir = Dir("standalone_labels");
+    const auto pq = PqFfv1(dir, "pq.mkv");
+    const auto sdr = WriteClip(dir / "sdr.mkv", Small("ffv1", "yuv420p10le"));
+    const std::vector<std::vector<std::string>> commands = {
+        {"depth", "--backend", "stub"}, {"flow", "--backend", "stub", "--hwaccel", "none"}, {"upscale", "--backend", "bicubic"}};
+    auto standalone = [&](const std::filesystem::path& clip, const std::filesystem::path& root) {
+        for (const auto& c : commands) {
+            std::vector<std::string> args = c;
+            args.insert(args.end(), {"--warp", "-i", clip.string(), "-o", root.string()});
+            const CliRun r = RunAll(args, dir / (clip.stem().string() + "_" + c[0] + ".log"));
+            INFO(c[0] << ": " << r.out);
+            REQUIRE(r.code == 0);
+        }
+    };
+    const auto pqRoot = dir / "pq_passes";
+    standalone(pq, pqRoot);
+    for (const char* pass : {"depth_raw", "depth_dlss", "mv_raw", "mv_dlss"}) {
+        INFO(pass);
+        CHECK(Manifest::Load(pqRoot / pass).sourceFormat == "yuv420p10+g.pq.sdr1");
+    }
+    CHECK(Manifest::Load(pqRoot / "color_sr").sourceFormat == "yuv420p10+c.pq.sdr1");
+
+    // process adopts them under its own labels: depth by the guide's, upscale by the colour's
+    const ProcessPlan withDepth = PlanProcess(OnlyStages(pq, pqRoot, {"depth"}));
+    const StageDecision& depth = Decision(withDepth, "depth");
+    INFO("depth: " << depth.kind << ": " << depth.detail);
+    CHECK(depth.kind != "source_changed");
+    CHECK(depth.action == "reuse");
+    CHECK(depth.sourceFormat == "yuv420p10+g.pq.sdr1");
+    const ProcessPlan withUpscale = PlanProcess(OnlyStages(pq, pqRoot, {"upscale"}));
+    const StageDecision& upscale = Decision(withUpscale, "upscale");
+    INFO("upscale: " << upscale.kind << ": " << upscale.detail);
+    CHECK(upscale.kind != "source_changed");
+    CHECK(upscale.sourceFormat == "yuv420p10+c.pq.sdr1");
+    // depth and flow off, read by DLSS: guides labelled for this reading - no note of a guide made before HDR was read, no error
+    ProcessOptions dlss = OnlyStages(pq, pqRoot, {"upscale"});
+    ApplyParamSpec(dlss.stages, "upscale.backend=dlss");
+    const ProcessPlan guidesOff = PlanProcess(dlss);
+    const StageDecision& reader = Decision(guidesOff, "upscale");
+    CHECK(reader.inputs.count("depth_dlss") == 1);
+    CHECK(reader.inputs.count("mv_dlss") == 1);
+    CHECK(reader.error.empty());
+    for (const PlanNote& n : guidesOff.warnings) CHECK(n.key != "convert.guide_unlabelled");
+
+    // an SDR source: the manifests of before - `source` holds the file and the hash only
+    const auto sdrRoot = dir / "sdr_passes";
+    standalone(sdr, sdrRoot);
+    const nlohmann::json source = {{"file", "sdr.mkv"}, {"hash", "sha256:" + Sha256File(sdr)}};
+    for (const char* pass : {"depth_raw", "depth_dlss", "mv_raw", "mv_dlss", "color_sr"}) {
+        INFO(pass);
+        const nlohmann::json j = ReadJson(sdrRoot / pass / Manifest::kFileName);
+        CHECK(j.at("source") == source);
+        CHECK_FALSE(j.contains("primaries"));
+    }
+}
+
+// The guides stop at the first frame of another colour class (TC-2, the guides' half of I17 (1)): frames 0-5 of a ProRes PQ clip are PQ,
+// 6 and on SDR by their headers - depth, flow and scenes refuse frame 6 with its number; the first six frames alone pass.
+TEST_CASE("Depth flow and scenes of a PQ source stop at its first SDR frame", "[integration][hdr][sdr1][depth][flow][scenes]") {
+    const auto dir = Dir("guide_class");
+    ClipSpec spec = Small("prores_ks", "yuv422p10le", 8);
+    spec.color = Tags(9, 9, 16);
+    spec.frameColor = [](int64_t i) { return i < 6 ? Tags(9, 9, 16) : Tags(1, 1, 1); };
+    const auto clip = WriteFlatClip(dir / "pq_then_sdr.mov", spec, FlatPicture{kGrey573, {}});
+    D3D12Device dev({true, false});
+    using Run = std::function<void(VideoDecoder&, int64_t)>;
+    const Run depth = [&](VideoDecoder& d, int64_t frames) {
+        DepthStageOptions o;
+        o.backend = "stub";
+        o.outputDir = dir / "depth";
+        RunDepth(d, dev, o, frames);
+    };
+    const Run flow = [&](VideoDecoder& d, int64_t frames) {
+        FlowStageOptions o;
+        o.backend = "stub";
+        o.outputDir = dir / "flow";
+        RunFlow(d, dev, o, frames);
+    };
+    const Run scenes = [&](VideoDecoder& d, int64_t frames) {
+        ScenesStageOptions o;
+        o.outputDir = dir / "scenes";
+        AnalyseScenes(d, o, frames);
+    };
+    for (const auto& [where, run] : std::vector<std::pair<std::string, Run>>{{"depth", depth}, {"flow", flow}, {"scenes", scenes}}) {
+        INFO(where);
+        {
+            VideoDecoder d(clip);
+            REQUIRE(ResolveColor(d.Info()).FromHdr());
+            try {
+                run(d, -1);
+                FAIL("frames turning SDR did not stop " << where);
+            } catch (const ColourClassChanged& e) {
+                CHECK(e.change.index == 6);
+                CHECK_THAT(std::string(e.what()), ContainsSubstring(where + ": frame 6 and on are SDR"));
+            }
+        }
+        VideoDecoder d(clip);
+        CHECK_NOTHROW(run(d, 6));
+    }
+}
+
+#ifdef DLSSVID_WITH_CUDA
+#include "io/VideoEncoder.h"
+#include "stages/flow/OfaFlowEstimator.h"
+
+// G1 (tc-plan §7.2) [gpu]: an 8-bit PQ HEVC under NVDEC hands out NV12 frames - its PQ codes. The flow of its SDR picture opens OFA for
+// ABGR8 and uploads the host frames instead. The manifest shows only the drop of both halves (each alone still gives "abgr8"), the log an
+// NV12 session falling back; U20 pins each half on its own.
+// Run only with the user's consent and while CI is idle (tc-plan §4.8 p. 11).
+TEST_CASE("OFA on 8-bit PQ HEVC with hwaccel cuda reads ABGR8", "[integration][hdr][sdr1][cli][flow][gpu]") {
+    std::string reason;
+    if (!OfaFlowEstimator::Available(&reason)) SKIP("OFA unavailable: " << reason);
+    if (!VideoEncoder::EncoderAvailable("hevc_nvenc")) SKIP("hevc_nvenc unavailable");
+    const auto dir = Dir("ofa_pq8");
+    ClipSpec spec;
+    spec.frames = 6;
+    spec.width = 320;  // NVENC's smallest
+    spec.height = 192;
+    spec.codec = "hevc_nvenc";
+    spec.pixFmt = "yuv420p";      // 8 bits: NV12 from NVDEC
+    spec.color = Tags(9, 9, 16);  // into the VUI
+    const auto clip = WriteClip(dir / "pq8.mp4", spec);
+    {
+        VideoDecoder probe(clip);
+        REQUIRE(probe.Info().color.cls == SourceClass::Pq);
+    }
+    const auto out = dir / "passes";
+    const CliRun r = RunAll({"flow", "--backend", "ofa", "--hwaccel", "cuda", "-i", clip.string(), "-o", out.string()}, dir / "flow.log");
+    INFO(r.out);
+    REQUIRE(r.code == 0);
+    CHECK_THAT(r.out, !ContainsSubstring("re-initialising for ABGR8"));  // opened for ABGR8 from the start, not an NV12 session's fallback
+    const Manifest raw = Manifest::Load(out / "mv_raw");
+    CHECK(raw.stageParams.value("input", "") == "abgr8");
+    CHECK(raw.sourceFormat == "yuv420p+g.pq.sdr1");
+    CHECK(Manifest::Load(out / "mv_dlss").sourceFormat == "yuv420p+g.pq.sdr1");
+}
+#endif

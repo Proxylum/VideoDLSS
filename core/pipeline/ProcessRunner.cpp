@@ -187,7 +187,10 @@ std::string MadeFromStoredRu(DisplayOrientation o) {
 struct RunContext {
     std::filesystem::path root;
     std::string sourceHash;
-    std::string sourceFormat;  // the layout the source decodes into (SourceFormatLabel: "yuv420p", "yuv420p+r90"): part of the fingerprints
+    // the layout the source decodes into (SourceFormatLabel: "yuv420p", "yuv420p+r90"): part of the fingerprints. TASK-0082 (TC-2): with the
+    // colour token of the stage's role - the colour stages' (upscale, nr, fg: "yuv420p10+c.pq.sdr1") and the guides' (scenes, depth,
+    // flow: "+g.pq.sdr1"; StageReadsGuideColour); an SDR source's two are the same, without a token. No label without a role
+    std::string colourLabel, guideLabel;
     int64_t needed = -1;  // source frames the run covers (-1: unknown)
     uint32_t sourceWidth = 0, sourceHeight = 0;  // as shown; the model input of depth follows from them (VRAM advice)
     uint32_t codedWidth = 0, codedHeight = 0;    // as stored (TASK-0072: a phone video kept landscape, shown turned)
@@ -595,13 +598,15 @@ StageDecision DecideStage(const RunContext& ctx, const ProcessStage& stage, cons
             }
     const bool fgSar = name == "fg" && !fgAspect.Square() && Get<std::string>(p, "backend", "dlssg") == "dlssg";
     if (fgSar) stageTool.app += "+fg.sar";
-    const PassFingerprint fp = ComputeFingerprint(name, ctx.sourceHash, p, d.inputs, stageTool, ctx.sourceFormat);
+    // TASK-0082 (TC-2): the label of the stage's role - a guide reads an HDR source otherwise than a colour stage (g. / c. token)
+    const std::string& label = StageReadsGuideColour(name) ? ctx.guideLabel : ctx.colourLabel;
+    const PassFingerprint fp = ComputeFingerprint(name, ctx.sourceHash, p, d.inputs, stageTool, label);
     d.fingerprint = fp.value;
-    d.sourceFormat = ctx.sourceFormat;
+    d.sourceFormat = label;
     d.params = fp.params;
     d.tool = fp.tool.ToJson();
     // the layout a pass on disk was made from: manifests from before the field come from the 8-bit 4:2:0 decode
-    const std::string sourceFormatNow = ctx.sourceFormat.empty() ? kLegacySourceFormat : ctx.sourceFormat;
+    const std::string sourceFormatNow = label.empty() ? kLegacySourceFormat : label;
 
     Manifest m;
     bool have = false;
@@ -911,11 +916,13 @@ Prepared Prepare(const ProcessOptions& options) {
         if (s.enabled) r.wanted[s.name] = s;
     }
     // TASK-0079: a source this version cannot process (HDR, wide gamut, ICtCp ...) - or with no stage on, pass through (an IPT base,
-    // RGB HDR; a non-SDR source into a container without colour tags) - is refused before the hash and the stages, with what still works
+    // RGB HDR; a non-SDR source into a container without colour tags) - is refused before the hash and the stages, with what still works.
+    // TASK-0082: the same plan gives the labels of the two roles (below)
+    const ColorPlan colourPlan = ResolveColor(r.info);
     if (r.wanted.empty() && options.encode && !options.output.empty())
         (void)PlanPassthroughColour(r.info, options.codec, options.outputFormat, options.output, "process: " + options.input.string());
     else
-        RequireColour(ResolveColor(r.info), r.wanted.empty() ? ColourUse::Passthrough : ColourUse::Process, "process: " + options.input.string());
+        RequireColour(colourPlan, r.wanted.empty() ? ColourUse::Passthrough : ColourUse::Process, "process: " + options.input.string());
     for (const char* stage : kColourStages)
         if (!r.wanted.count(stage))
             for (const auto& pass : StageFamilyPasses(stage)) r.ctx.switchedOff.insert(pass);
@@ -947,7 +954,8 @@ Prepared Prepare(const ProcessOptions& options) {
             Throw("process: --force: unknown stage '" + f + "' " + PipelineStageNamesText());
     r.sourceFile = options.input.filename().string();
     r.ctx.sourceHash = options.sourceHash.rfind("sha256:", 0) == 0 ? options.sourceHash : "sha256:" + Sha256FileCached(options.input);
-    r.ctx.sourceFormat = SourceFormatLabel(r.info.decoded, r.info.orientation);
+    r.ctx.colourLabel = SourceFormatLabel(r.info.decoded, r.info.orientation, colourPlan.ColourToken());
+    r.ctx.guideLabel = SourceFormatLabel(r.info.decoded, r.info.orientation, colourPlan.GuideToken());
     r.ctx.sourceWidth = r.info.width;
     r.ctx.sourceHeight = r.info.height;
     r.ctx.codedWidth = r.info.codedWidth;
@@ -1013,8 +1021,9 @@ std::optional<ScenesSource> ProjectScenes(const RunContext& ctx, StageDecision& 
     }
     // a run: over stored scores when they stand for this source (not when asked to recompute)
     std::optional<ScenesSource> scores;
-    // forced: decoded again - but threshold 0 has nothing to recompute, and writing it without the scores would lose them
-    if (d.kind != "forced" || sc.threshold <= 0.0) scores = FindSceneScores(ctx.root, ctx.sourceHash, ctx.sourceFormat, ctx.needed);
+    // forced: decoded again - but threshold 0 has nothing to recompute, and writing it without the scores would lose them. TC-2: the scores
+    // of the guide colour (a PQ source's SDR picture), found by the guide label
+    if (d.kind != "forced" || sc.threshold <= 0.0) scores = FindSceneScores(ctx.root, ctx.sourceHash, ctx.guideLabel, ctx.needed);
     if (sc.threshold <= 0.0) {  // off: no cut; the scores (when any) are kept for the way back
         sc.known = true;
         sc.off = true;
@@ -1730,7 +1739,7 @@ ProcessResult RunProcess(const ProcessOptions& options) {
                 o.outputDir = root;
                 o.sourceFile = sourceFile;
                 o.sourceHash = sourceHash;
-                o.sourceFormat = ctx.sourceFormat;
+                o.sourceFormat = d.sourceFormat;  // TC-2: the guide label, as StampPass writes it - the stored scores are looked up by it
                 ScenesRunResult r;
                 if (sceneScores) {
                     r = RederiveScenes(sceneScores->manifest, sceneScores->scores, o);

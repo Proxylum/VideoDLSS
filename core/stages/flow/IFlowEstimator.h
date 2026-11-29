@@ -15,7 +15,9 @@ struct FlowEstimatorConfig {
     int maxRes = 720;         // shorter side cap for the model input (searaft); OFA runs at source res
     bool fp16 = true;
     std::string modelsDir;
-    nlohmann::json extra = nlohmann::json::object();  // ofa: perf_level (slow|medium|fast), grid (1|2|4); stub: dx, dy
+    // ofa: perf_level (slow|medium|fast), grid (1|2|4), input ("abgr": host frames - ApplyGuideColour off the SDR path, not a user's
+    // parameter); stub: dx, dy
+    nlohmann::json extra = nlohmann::json::object();
 };
 
 // One frame as the estimator may consume it: CPU RGB ([0,1] float, R G B) and/or the GPU
