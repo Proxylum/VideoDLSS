@@ -255,16 +255,31 @@ TEST_CASE("A pass version keeps its source label; its JSON says it only with a c
         CHECK(cur->sourceFormat == format);
         CHECK_FALSE(cur->ToJson().contains("source_format"));
     }
-    // the history keeps it, and so does gc's report of a version it removes
+    // the source's hash as well (review r1 of TC-3: the versions panel tells a version of another file by it) - never in the JSON
+    {
+        const auto cur = CurrentPassVersion(root, "color_sr");
+        REQUIRE(cur);
+        CHECK(cur->sourceHash == "sha256:src");
+        CHECK_FALSE(cur->ToJson().contains("source_hash"));
+        CHECK(cur->ToJson().dump().find("sha256:src") == std::string::npos);
+    }
+    // the history keeps them, and so does gc's report of a version it removes
     label("yuv420p10+c.2020");
+    {
+        Manifest m = Manifest::Load(root / "color_sr");
+        m.sourceHash = "sha256:other";
+        m.Save(root / "color_sr");
+    }
     const auto id = RetirePassVersion(root, "color_sr");
     REQUIRE(id);
     MakePass(root, "color_sr", "sha256:bbbb2222ffff", "2026-11-30T10:10:00Z", 2);
     const auto all = ListPassVersions(root, "color_sr");
     REQUIRE(all.size() == 2);
     CHECK(all[0].sourceFormat.empty());
+    CHECK(all[0].sourceHash == "sha256:src");
     CHECK_FALSE(all[0].ToJson().contains("source_format"));
     CHECK(all[1].id == *id);
+    CHECK(all[1].sourceHash == "sha256:other");
     CHECK(all[1].sourceFormat == "yuv420p10+c.2020");
     CHECK(all[1].ToJson().value("source_format", std::string()) == "yuv420p10+c.2020");
     const PassGcReport gc = GcPassVersions(root, 1, "color_sr");

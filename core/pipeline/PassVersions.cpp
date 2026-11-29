@@ -38,6 +38,7 @@ PassVersionInfo InfoFor(const std::string& pass, const std::filesystem::path& di
     v.tool = m.tool;
     v.inputs = m.inputs;
     v.sourceFormat = m.sourceFormat;
+    v.sourceHash = m.sourceHash;
     return v;
 }
 

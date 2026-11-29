@@ -47,6 +47,9 @@ struct PassVersionInfo {
     // it was made from); "" when the manifest says none. ToJson writes it as "source_format" only when it holds a colour token, so the
     // JSON of an SDR project keeps its bytes.
     std::string sourceFormat;
+    // the manifest's `source.hash` ("sha256:<hex>"; "" when it says none): the versions panel tells a version of another file at the
+    // source's path from one of another reading by it, as the stage card does. Not in ToJson
+    std::string sourceHash;
     nlohmann::json ToJson() const;
 };
 

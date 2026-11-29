@@ -12082,6 +12082,37 @@ TEST_CASE("The outcome card names the result's colour", "[app][hdr]") {
     CHECK(model.plan().colour->domain == D::AsIs);
     CHECK(row->text() == asIsHdr);
     CHECK_FALSE(row->isHidden());
+    // review r1 of TC-3: a stage's refusal is no plan error - the plan is built and says the result's colour, so the row stays, as
+    // «Видео» and «Время» do, and `process --plan` prints its `colour:` (NR reads a depth of the stage off made by `process` before TC-2)
+    {
+        const auto guide = model.project().passesRoot / "depth_dlss";
+        {
+            PassWriter w(guide, Manifest::ForPass(PassKind::DepthDlss, 64, 48, FileFormat::Exr));
+            for (int f = 0; f < 2; ++f) w.WriteFrame(f, MakePassImage(PassKind::DepthDlss, 64, 48));
+            w.Finish();
+        }
+        Manifest m = Manifest::Load(guide);
+        m.sourceFormat = "yuv420p10";
+        m.Save(guide);
+        stages(model, "nr");
+        model.setStageParams("nr", {{"backend", "stub"}});
+        model.refreshPlan();
+        panel.refresh();
+        CHECK(model.planError().isEmpty());
+        CHECK(model.planBlocker() ==
+              QString::fromUtf8("Пасс depth_dlss (стадия «Глубина») сделан до учёта цвета HDR-источника: включите эту стадию или удалите пасс"));
+        REQUIRE(model.plan().colour);
+        CHECK(*model.plan().colour == PlanColour{D::SdrFromHdr, ColorTags{1, 1, 1, 1}});
+        CHECK(row->text() == sdrPq);
+        CHECK_FALSE(row->isHidden());
+        CHECK_FALSE(name->isHidden());
+        CHECK(panel.findChild<QLabel*>("outVideo")->text() != QString("—"));
+        bool blockerShown = false;  // the refusal under «Что получится», with the row
+        for (QLabel* l : panel.findChildren<QLabel*>())
+            if (l->text() == model.planBlocker() && !l->isHidden()) blockerShown = true;
+        CHECK(blockerShown);
+        std::filesystem::remove_all(guide);
+    }
     // P3 PQ in the same panel: bicubic stops it - no plan, the row hidden; with every stage off it is passed through with its HDR
     model.openVideo(Q(PqClip(d, "p3.mkv", RawTags{9, 12, 16, 1, 0})));
     stages(model, "upscale");
@@ -12215,7 +12246,9 @@ TEST_CASE("The versions panel marks passes made before HDR was read", "[app][hdr
         CHECK(toneOf(states, "color_sr", true) == "warn");
         CHECK(stateOf(states, "color_sr", false) == previous);
         CHECK(stateOf(states, "color_nr", true) == now);
+        CHECK(toneOf(states, "color_nr", true) == "muted");  // unmarked: as before TC-3
         CHECK(stateOf(states, "color_nr", false) == previous + sep + hdr);
+        CHECK(toneOf(states, "color_nr", false) == "muted");  // a marked previous version: the stage does not read it
         CHECK(stateOf(states, "depth_dlss", true) == now + sep + other);  // the guides' reading, not the colour stages'
         CHECK(toneOf(states, "depth_dlss", true) == "warn");
         CHECK(stateOf(states, "depth_dlss", false) == previous);
@@ -12240,12 +12273,16 @@ TEST_CASE("The versions panel marks passes made before HDR was read", "[app][hdr
         const auto states = VersionStates(panel);
         CHECK(stateOf(states, "color_sr", true) == now + QString::fromUtf8(" · будет заменена") + sep + hdr);
         CHECK(toneOf(states, "color_sr", true) == "warn");
-        // R11: the versions card is no wider than the panel gives it (a marked state on one line made it 998 px of 873) - a marked state
-        // wraps within its cell and is shown whole, the others keep one line
+        // R11: the versions card ends within what the panel shows of its content (a marked state on one line made it 998 px of 873; the
+        // scroll area widens its content to the card's least width, so the card's own width tells nothing) - a marked state wraps within
+        // its cell and is shown whole, the others keep one line
         REQUIRE_FALSE(states.empty());
         QWidget* card = states.begin()->second->parentWidget()->parentWidget();
         REQUIRE(card);
-        CHECK(card->minimumSizeHint().width() <= card->width());
+        QScrollArea* area = nullptr;
+        for (QWidget* w = card; w && !area; w = w->parentWidget()) area = qobject_cast<QScrollArea*>(w);
+        REQUIRE(area);
+        CHECK(card->mapTo(area, QPoint(card->width(), 0)).x() <= area->viewport()->mapTo(area, QPoint(area->viewport()->width(), 0)).x());
         for (const auto& [key, label] : states) {
             const bool marked = label->text().contains(QString::fromUtf8("сделан")) || label->text().contains(QString::fromUtf8("метки"));
             CHECK(label->wordWrap() == marked);
@@ -12268,6 +12305,109 @@ TEST_CASE("The versions panel marks passes made before HDR was read", "[app][hdr
         const auto states = VersionStates(panel);
         CHECK(states.size() == 9);
         for (const auto& [key, label] : states) CHECK_FALSE(label->text().contains(QString::fromUtf8("сделан")));
+    }
+    // review r1 of TC-3: the versions of another file at the source's path (their hash; the stage card says «другой исходник») are not
+    // marked - those of this file are, as those that record no hash above
+    {
+        auto rehash = [&](const std::string& hash) {
+            for (const auto& v : ListPassVersions(d / "pq_passes")) {
+                Manifest m = Manifest::Load(v.dir);
+                m.sourceHash = hash;
+                m.Save(v.dir);
+            }
+        };
+        AppModel model(true);
+        model.openProject(Q(d / "pq.dlssvid.json"));
+        model.refreshPlan();
+        REQUIRE(model.planError().isEmpty());
+        REQUIRE_FALSE(model.plan().sourceHash.empty());
+        REQUIRE(model.colourLabel() == "yuv420p10+c.pq.sdr1");
+        rehash("sha256:" + std::string(64, 'e'));
+        for (const auto& v : ListPassVersions(d / "pq_passes")) CHECK(v.sourceHash == "sha256:" + std::string(64, 'e'));
+        {
+            ProjectPanel panel(model, queue);
+            panel.refresh();
+            const auto states = VersionStates(panel);
+            CHECK(states.size() == 9);
+            CHECK(stateOf(states, "color_sr", true) == now);
+            CHECK(toneOf(states, "color_sr", true) == "muted");
+            CHECK(stateOf(states, "color_nr", false) == previous);
+            CHECK(stateOf(states, "depth_dlss", true) == now);
+            CHECK(stateOf(states, "color_fg", true) == now);
+            for (const auto& [key, label] : states) {
+                CHECK_FALSE(label->text().contains(QString::fromUtf8("сделан")));
+                CHECK_FALSE(label->text().contains(QString::fromUtf8("метки")));
+            }
+        }
+        rehash(model.plan().sourceHash);  // this file's: marked as without a hash
+        {
+            ProjectPanel panel(model, queue);
+            panel.refresh();
+            const auto states = VersionStates(panel);
+            CHECK(stateOf(states, "color_sr", true) == now + sep + hdr);
+            CHECK(toneOf(states, "color_sr", true) == "warn");
+            CHECK(stateOf(states, "color_nr", false) == previous + sep + hdr);
+            CHECK(stateOf(states, "depth_dlss", true) == now + sep + other);
+            CHECK(stateOf(states, "color_fg", true) == now + sep + unlabelled);
+        }
+        rehash("");
+    }
+    // review r1 of TC-3: a restore - «Вернуть» on the version `process` made before TC-2, its run of the stage in the history under the
+    // fingerprint the plan wants: the card is «вернётся версия …» (tone ok), the current version is marked - never «совпадает» with it
+    {
+        const auto root = d / "restore_passes";
+        Project p = Project::Create(PqClip(d, "restore.mkv", RawTags{9, 9, 16, 1, 0}), root);
+        for (auto& st : p.stages) {
+            st.enabled = st.name == "upscale";
+            if (st.name == "upscale") st.params["backend"] = "bicubic";
+        }
+        p.resultVideo = d / "restore_result.mkv";
+        p.codec = "ffv1";
+        p.Save(d / "restore.dlssvid.json");
+        auto upscaleOf = [](const AppModel& model) -> const StageDecision* {
+            for (const auto& s : model.plan().stages)
+                if (s.name == "upscale") return &s;
+            return nullptr;
+        };
+        std::string fp, hash;
+        {
+            AppModel model(true);
+            model.openProject(Q(d / "restore.dlssvid.json"));
+            model.refreshPlan();
+            REQUIRE(model.planError().isEmpty());
+            REQUIRE(upscaleOf(model));
+            REQUIRE(upscaleOf(model)->sourceFormat == "yuv420p10+c.pq.sdr1");
+            fp = upscaleOf(model)->fingerprint;
+            hash = model.plan().sourceHash;
+        }
+        auto signed_ = [&](const char* label, const std::string& fingerprint) {
+            pass(root / "color_sr", PassKind::ColorSr, label);
+            Manifest m = Manifest::Load(root / "color_sr");
+            m.fingerprint = fingerprint;
+            m.sourceHash = hash;
+            m.Save(root / "color_sr");
+        };
+        signed_("yuv420p10+c.pq.sdr1", fp);  // TC-2's run of the stage
+        REQUIRE(RetirePassVersion(root, "color_sr"));
+        signed_("yuv420p10", "sha256:" + std::string(64, 'a'));  // brought back by «Вернуть»
+        AppModel model(true);
+        model.openProject(Q(d / "restore.dlssvid.json"));
+        model.refreshPlan();
+        REQUIRE(model.planError().isEmpty());
+        REQUIRE(upscaleOf(model));
+        REQUIRE(upscaleOf(model)->action == "restore");
+        const AppModel::StageCardState card = model.cardState("upscale");
+        REQUIRE(card.tone == "ok");
+        REQUIRE(card.state == QString::fromUtf8("вернётся версия ") + VersionLabel(upscaleOf(model)->version));
+        ProjectPanel panel(model, queue);
+        panel.refresh();
+        const auto states = VersionStates(panel);
+        CHECK(states.size() == 2);
+        CHECK(stateOf(states, "color_sr", true) == now + sep + card.state + sep + hdr);
+        CHECK_FALSE(stateOf(states, "color_sr", true).contains(QString::fromUtf8("совпадает")));
+        CHECK(toneOf(states, "color_sr", true) == "warn");
+        CHECK(stateOf(states, "color_sr", false) == previous);  // the version the run brings back: this reading's
+        CHECK(toneOf(states, "color_sr", false) == "muted");
     }
 
     // wide gamut: the same versions said without «HDR»

@@ -370,8 +370,12 @@ it is, with its HDR or its colour tags. The plan also says the result's colour o
 `the codes as they are, under the source's tags - …`, `the source as it is, with its HDR - …` or `… with its colour tags - …`: the
 tags the encoder is given; its JSON has `colour` - `domain` `sdr_from_hdr` / `codes` / `as_is` and `tags`), the GUI's «Что
 получится» a «Цвет» row («SDR BT.709 из HDR PQ», «коды как есть, под тегами источника», «как есть, с HDR» / «как есть, с его тегами
-цвета»). It is the result's colour - `info`'s `colour:` line is the source's. An SDR source has neither, nor does a plan that writes
-no result (`--no-encode`). Both are said before the run: when the colour stages are skipped at run time, an HDR source's still say
+цвета»). It is the result's colour - `info`'s `colour:` line is the source's. A source on the SDR (legacy) path has neither, nor
+does a plan that writes no result (`--no-encode`); a file whose layers disagree (SDR frames under HDR codec tags), which `info` calls
+SDR, is off that path: written as it is, it gets both - `the source as it is, with its colour tags - …`, «как есть, с его тегами
+цвета». The row is hidden only when no plan is built (the decode refused, the colour stopped, a parameter or container error); when a
+stage of a built plan refuses to run (the depth or vectors pass of a stage off, below), it stays, as «Видео» and «Время» do, and
+`process --plan` prints `colour:` too. Both are said before the run: when the colour stages are skipped at run time, an HDR source's still say
 SDR BT.709 from HDR, as `convert.to_sdr` does, while the result is written as it is, with its HDR (its notes say so). Passes record
 the reading in `source.format` (`yuv420p10+c.pq.sdr1`, a guide `yuv420p10+g.pq.sdr1`; wide gamut `+c.2020`, log `+c.log`), also
 those of a standalone stage command: a pass of such a source made by an earlier version is recomputed, the old one kept as a version (the stage card: «пересчёт: изменилось чтение цвета HDR-источника»;
@@ -698,7 +702,7 @@ result, `W`), «Только после» and «Сетка 2×2»; one chip per 
 menu of previous versions (`<pass>@<id>`, also valid in `render --layers`); presets «Апскейл ↔ Улучшение» and
 «Исходник ↔ Глубина» live in the «Вид» menu; «Инженерный режим» (`Ctrl+E`) reveals the layer stack and the inspector.
 The project panel (stage 9) shows the source (frame, sound, passes, hash and whether the passes match it), «Что получится»
-(the result's size and rate, for a source that is not SDR its colour - «Цвет», «HDR sources» above -, the time and disk of what
+(the result's size and rate, for a source off the SDR path its colour - «Цвет», «HDR sources» above -, the time and disk of what
 will run, one button «Обработать · N стадий», `Ctrl+Enter`), one
 card per stage with a form built from the stage schema (backend list, scale / multiplier toggles, sliders; the rows in
 groups, the less used ones under a collapsed «Ещё настройки» that names what was changed, ↺ per row and «Сбросить» for
@@ -716,7 +720,8 @@ follows the codec: .mp4, .mov for ProRes, .mkv for FFV1) and the pass versions o
 ones first; a version of a stage's pass made from another reading of the colour of a source the stages process off the SDR path - HDR
 PQ / HLG, wide gamut, log - says so after its state: «предыдущая · сделан до учёта цвета HDR-источника» (wide gamut, log: «… цвета
 источника»), «сделан при другом чтении цвета источника», «без метки цвета источника»; the current one too, as a warning (a stage that
-is off does not recompute it); not a version of another layout or turn, a mask or a folder of your own). The NR card shows every
+is off does not recompute it) and then never «совпадает» - a restore says the card's «вернётся версия …»; not a version of another
+layout or turn, of another file at the source's path (the stage card's «другой исходник»), a mask or a folder of your own). The NR card shows every
 DLSS 5 setting (TASK-0046): style (natural, cinematic, default - the numbers of
 Visual Enhancer's «Style N»; styles 3..6 and the render preset left the schema after PR-2 measured them: 3..6 = cinematic,
 the preset changed nothing), intensity (our edit strength after the model: 0 = the upscaled frame without the model, no

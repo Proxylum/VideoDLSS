@@ -678,6 +678,13 @@ void ProjectPanel::refreshVersions() {
         versionsGrid_->addWidget(params, row, 2);
         versionsGrid_->addWidget(Muted(HumanWhen(v.created), versionsRows_), row, 3);
         versionsGrid_->addWidget(new QLabel(HumanBytes(v.bytes), versionsRows_), row, 4);
+        // TASK-0083 (HDR step TC-3): a version of a stage's pass made from another reading of the source's colour (before TC-2, by the
+        // other role) - the current one too: a stage that is off says it nowhere else. A mask, a folder of the user's: no stage, no mark;
+        // a version of another file at the source's path neither (its hash: the stage card's «другой исходник», not another reading)
+        const std::string want = stage.empty() ? std::string() : StageReadsGuideColour(stage) ? model_.guideLabel() : model_.colourLabel();
+        const std::string& hashNow = model_.plan().sourceHash;
+        const bool otherFile = !v.sourceHash.empty() && !hashNow.empty() && v.sourceHash != hashNow;
+        const QString colour = otherFile ? QString() : VersionColourText(v.sourceFormat, want);
         QString state;
         const char* tone = "muted";
         if (v.current) {
@@ -686,20 +693,23 @@ void ProjectPanel::refreshVersions() {
             if (st.runs) {
                 state += tr(" · будет заменена");
                 tone = "warn";
-            } else if (st.tone == "ok") {
+            } else if (st.tone == "ok" && colour.isEmpty()) {
                 state += tr(" · совпадает");
                 tone = "ok";
+            } else if (st.tone == "ok") {
+                // a card «ok» whose current version is marked: not the version the stage reads - a restore brings another one back
+                // («Вернуть» on a version of before TC-2), or the stage decides by its last pass (depth_dlss) and this is the first
+                bool restore = false;
+                for (const auto& s : model_.plan().stages)
+                    if (s.name == stage) restore = s.action == "restore";
+                if (restore) state += " · " + st.state;  // the card's «вернётся версия …»
             }
         } else {
             state = tr("предыдущая");
         }
-        // TASK-0083 (HDR step TC-3): a version of a stage's pass made from another reading of the source's colour (before TC-2, by the
-        // other role) - the current one too: a stage that is off says it nowhere else. A mask, a folder of the user's: no stage, no mark
-        const std::string want = stage.empty() ? std::string() : StageReadsGuideColour(stage) ? model_.guideLabel() : model_.colourLabel();
-        const QString colour = VersionColourText(v.sourceFormat, want);
         if (!colour.isEmpty()) {
             state += " · " + colour;
-            if (v.current) tone = "warn";  // «совпадает» never comes with it: a label that differs is source_changed
+            if (v.current) tone = "warn";  // a previous version stays muted: the stage does not read it
         }
         auto* stateLabel = new QLabel(state, versionsRows_);
         // a marked state wraps: on one line it would widen the grid past the panel's 900 px (the other states keep theirs)
