@@ -233,7 +233,8 @@ std::vector<PlanNote> ProcessingNotes(const ColorPlan& plan, const SourceColor& 
     }
     if (c.bitDepth >= 12)
         note("convert.twelve_bit", "note", "the source has " + std::to_string(c.bitDepth) + " bits: passes (EXR half) keep about 11 bits");
-    if (c.effective.range == 2) note("convert.full_range", "note", "the source is full range: the result keeps it, tagged full range");
+    if (c.effective.range == 2)  // what the file keeps of it is the encode's note (encode.range_lost: ProRes, MOV's nclc, AVI)
+        note("convert.full_range", "note", "the source is full range: processing keeps it (a codec or container that keeps no range is warned of)");
     if (nrParams && plan.FromHdr()) {
         const std::string asked = nrParams->is_object() ? nrParams->value("input_transfer", std::string("srgb")) : std::string("srgb");
         if (asked != "srgb")

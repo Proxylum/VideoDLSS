@@ -11198,7 +11198,9 @@ TEST_CASE("Colour row texts: what cannot be read right, HDR10 only of BT.2020, n
         SourceColor twelve = pq;
         twelve.bitDepth = 12;
         CHECK(text(twelve, "convert.twelve_bit") == QString::fromUtf8("Источник в 12 бит: пассы (EXR half) хранят около 11 бит"));
-        CHECK(text(pq, "convert.full_range").startsWith(QString::fromUtf8("Полный диапазон источника: обработка его сохраняет")));
+        // processing keeps it; the tag is the file's (encode.range_lost where it keeps none) - not claimed (review r1 of TC-2)
+        CHECK(text(pq, "convert.full_range") == QString::fromUtf8("Полный диапазон источника: обработка его сохраняет (о кодеке или контейнере, "
+                                                                  "которые диапазон не хранят, — отдельное предупреждение)"));
         CHECK(text(pq, "convert.nr_curve_not_applied") ==
               QString::fromUtf8("Улучшение: входная кривая не применяется — на вход приходят кадры SDR BT.709 из HDR"));
         // the guide named as the core's text starts (ProcessRunner's CheckInputsColour), its stage as the cards say it
@@ -11644,7 +11646,8 @@ TEST_CASE("A wide-gamut source processes as codes with its tooltip", "[app][hdr]
 }
 
 // TASK-0082 (A4): a pass of the same file read in another colour (made before TC-2: labelled by the layout alone) - the stage card and the
-// NR preview say so, not «другой исходник» / «входы пересчитаны»; another layout or turn is still said as before
+// NR preview say so, not «другой исходник» / «входы пересчитаны»; another layout or turn, or another file at the path (review r1 of TC-2),
+// is still said as before
 TEST_CASE("The card and the NR preview name a changed colour reading", "[app][hdr]") {
     // the NR preview's key: its colour pass remade under the new label changes the inputs too - the colour reading is named first
     auto key = [](const char* label, const char* input) {
@@ -11675,6 +11678,17 @@ TEST_CASE("The card and the NR preview name a changed colour reading", "[app][hd
     CHECK(NrPreviewStaleReason(shown, now, false) == inputs);
     now.keyJson = key("yuv420p10", "b");  // the same reading, other inputs
     CHECK(NrPreviewStaleReason(shown, now, false) == inputs);
+    // another file at the source's path (its hash in the key, as the stage card's): not a colour reading of the same file
+    auto keyOf = [&](const char* label, const char* input, const char* source) {
+        return std::string(R"({"source":")") + source + R"(",)" + key(label, input).substr(1);
+    };
+    shown.keyJson = keyOf("yuv420p10", "a", "h1");
+    now.keyJson = keyOf("yuv420p10+c.pq.sdr1", "b", "h2");
+    CHECK(NrPreviewStaleReason(shown, now, false) == inputs);
+    now.keyJson = keyOf("yuv420p10+c.pq.sdr1", "a", "h2");  // the label and the file alone
+    CHECK(NrPreviewStaleReason(shown, now, false) == inputs);
+    now.keyJson = keyOf("yuv420p10+c.pq.sdr1", "b", "h1");  // the same file
+    CHECK(NrPreviewStaleReason(shown, now, false) == hdr);
 
     // the stage card: a PQ project whose depth the build before made (its label without the guide token)
     App();

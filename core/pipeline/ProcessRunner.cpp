@@ -1559,6 +1559,47 @@ std::vector<PlanNote> ResultNotes(const Prepared& pr, const ProcessOptions& opti
     AddNotes(notes, PlanResultColour(pr.info, options.codec, options.outputFormat, options.output, "process: " + options.input.string()).encodeNotes);
     return notes;
 }
+
+// What a pass folder holds before a stage runs: the time of its manifest (nullopt: none) - after a failure, IsRunDebris tells this run's
+// debris from a signed version the run did not touch.
+std::optional<std::filesystem::file_time_type> ManifestTimeOf(const std::filesystem::path& dir) {
+    if (!Manifest::Exists(dir)) return std::nullopt;
+    std::error_code ec;
+    const auto t = std::filesystem::last_write_time(dir / Manifest::kFileName, ec);
+    if (ec) return std::nullopt;
+    return t;
+}
+
+// A pass folder a failed stage left is this run's debris - it must not stay the current pass nor go to the history: no manifest (the stage
+// died before Finish), a manifest this run wrote (no fingerprint, or not the one that was there), or frames newer than the manifest that was
+// there (a rerun in place - forced, incomplete - cut short). A signed version the run did not touch is not.
+bool IsRunDebris(const std::filesystem::path& dir, const std::optional<std::filesystem::file_time_type>& manifestBefore) {
+    if (!std::filesystem::exists(dir)) return false;
+    if (!manifestBefore || !Manifest::Exists(dir)) return true;
+    std::error_code ec;
+    const auto now = std::filesystem::last_write_time(dir / Manifest::kFileName, ec);
+    try {
+        if (ec || now != *manifestBefore || Manifest::Load(dir).fingerprint.empty()) return true;
+    } catch (const std::exception&) {
+        return true;
+    }
+    for (auto entry = std::filesystem::directory_iterator(dir, ec); !ec && entry != std::filesystem::directory_iterator(); entry.increment(ec)) {
+        std::error_code tec;
+        const auto t = std::filesystem::last_write_time(entry->path(), tec);
+        if (!tec && t > *manifestBefore) return true;
+    }
+    return false;
+}
+
+// Removes the debris `dir`: its bytes, nullopt when it could not be removed (said in the log)
+std::optional<uint64_t> RemoveRunDebris(const std::filesystem::path& dir) {
+    const uint64_t bytes = DirectoryBytes(dir);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    if (!ec) return bytes;
+    Log()->warn("process: cannot remove the partial {} {}: {}", dir.filename().string(), dir.string(), ec.message());
+    return std::nullopt;
+}
 }  // namespace
 
 ProcessPlan PlanProcess(const ProcessOptions& options) {
@@ -1829,6 +1870,8 @@ ProcessResult RunProcess(const ProcessOptions& options) {
                     if (pass == d.outputs.back() || rep.retired.empty()) rep.retired = *id;
                     retiredAny = true;
                 }
+        std::map<std::string, std::optional<std::filesystem::file_time_type>> manifestsBefore;  // what the stage's passes are before it runs
+        for (const auto& pass : StageFamilyPasses(name)) manifestsBefore[pass] = ManifestTimeOf(root / pass);
         const auto t0 = Clock::now();
         double childMsPerFrame = 0.0, childSeconds = 0.0;  // fg in its own process: its own timing, without the start-up
         try {
@@ -1938,12 +1981,7 @@ ProcessResult RunProcess(const ProcessOptions& options) {
                 // What is on disk before the run: after a failure, the debris of this run is removed, while a signed version
                 // the run did not touch (an in-place completion that died early) stays current.
                 const std::filesystem::path fgDir = root / "color_fg";
-                std::optional<std::filesystem::file_time_type> manifestBefore;
-                if (Manifest::Exists(fgDir)) {
-                    std::error_code ec;
-                    const auto t = std::filesystem::last_write_time(fgDir / Manifest::kFileName, ec);
-                    if (!ec) manifestBefore = t;
-                }
+                const std::optional<std::filesystem::file_time_type> manifestBefore = ManifestTimeOf(fgDir);
                 std::optional<std::string> failure;
                 nlohmann::json failDetails = nlohmann::json::object();
                 if (!options.fgExecutable.empty()) {
@@ -2019,32 +2057,12 @@ ProcessResult RunProcess(const ProcessOptions& options) {
                     }
                 }
                 if (failure) {
-                    // Debris: no manifest (the process died before Finish), a manifest this run wrote (no fingerprint, or
-                    // not the one that was there) - it must not stay the current color_fg nor go to the history.
-                    bool debris = std::filesystem::exists(fgDir);
-                    if (debris && manifestBefore && Manifest::Exists(fgDir)) {
-                        std::error_code ec;
-                        const auto now = std::filesystem::last_write_time(fgDir / Manifest::kFileName, ec);
-                        try {
-                            debris = ec || now != *manifestBefore || Manifest::Load(fgDir).fingerprint.empty();
-                        } catch (const std::exception&) {
-                            debris = true;
-                        }
-                        // a rerun in place (forced, incomplete) rewrites the frames of the signed version: one written
-                        // by this run (possibly cut short by the crash) makes the folder debris as well
-                        for (auto entry = std::filesystem::directory_iterator(fgDir, ec); !debris && !ec && entry != std::filesystem::directory_iterator(); entry.increment(ec)) {
-                            std::error_code tec;
-                            const auto t = std::filesystem::last_write_time(entry->path(), tec);
-                            if (!tec && t > *manifestBefore) debris = true;
-                        }
-                    }
-                    if (debris) {
-                        const uint64_t bytes = DirectoryBytes(fgDir);
-                        std::error_code ec;
-                        std::filesystem::remove_all(fgDir, ec);
-                        if (ec) Log()->warn("process: cannot remove the partial color_fg {}: {}", fgDir.string(), ec.message());
-                        failDetails["partial"] = ec ? "kept" : "removed";
-                        failDetails["removed_bytes"] = ec ? 0 : bytes;
+                    // Debris (IsRunDebris: no manifest - the process died before Finish -, a manifest this run wrote, frames of a
+                    // rerun in place cut short by the crash) must not stay the current color_fg nor go to the history.
+                    if (IsRunDebris(fgDir, manifestBefore)) {
+                        const std::optional<uint64_t> bytes = RemoveRunDebris(fgDir);
+                        failDetails["partial"] = bytes ? "removed" : "kept";
+                        failDetails["removed_bytes"] = bytes ? *bytes : 0;
                     } else if (std::filesystem::exists(fgDir)) {
                         failDetails["partial"] = "kept";  // the previous signed version, untouched by this run
                     }
@@ -2058,6 +2076,13 @@ ProcessResult RunProcess(const ProcessOptions& options) {
                 }
                 fgSkipped = rep.status == "failed" || rep.status == "disabled";
             }
+        } catch (const ColourClassChanged& e) {
+            // TASK-0082 (review r1 of TC-2): a stage stopped at a frame of another colour class leaves its pass cut there (PassWriter's
+            // Finish while unwinding); in MKV (no frame count to check it by) the next run would adopt it whole and encode a result cut at
+            // that frame. This run's debris goes, as fg's; a signed version the run did not touch stays. Other failures leave theirs as before.
+            for (const auto& pass : StageFamilyPasses(name))
+                if (IsRunDebris(root / pass, manifestsBefore[pass])) RemoveRunDebris(root / pass);
+            Throw("process: stage '" + name + "' failed: " + e.what());
         } catch (const std::exception& e) {
             Throw("process: stage '" + name + "' failed: " + e.what());
         }

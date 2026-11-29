@@ -258,7 +258,7 @@ QString PlanNoteText(const SourceColor& c, const PlanNote& n) {
         return (c.bitDepth > 0 ? Tr("Источник в %1 бит").arg(c.bitDepth) : Tr("Источник в 12 бит и больше")) +
                Tr(": пассы (EXR half) хранят около 11 бит");
     if (n.key == "convert.full_range")  // what the container keeps of it is encode.range_lost's
-        return Tr("Полный диапазон источника: обработка его сохраняет, результат помечается полным диапазоном");
+        return Tr("Полный диапазон источника: обработка его сохраняет (о кодеке или контейнере, которые диапазон не хранят, — отдельное предупреждение)");
     if (n.key == "convert.nr_curve_not_applied")  // the curve asked is on the card: not repeated
         return Tr("Улучшение: входная кривая не применяется — на вход приходят кадры SDR BT.709 из HDR");
     if (n.key == "convert.guide_unlabelled") {

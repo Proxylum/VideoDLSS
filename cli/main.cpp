@@ -448,7 +448,7 @@ DynamicRange ParseDynamicRange(const std::string& s) {
 
 // TASK-0082 (HDR step TC-2): what a colour pass folder exports as. A pass is not converted: an SDR one (srgb without primaries: the
 // legacy reading's; srgb / bt709: SDR BT.709, of HDR too) goes as before, codes (pq / hlg, log, srgb under other primaries) as they are;
-// SDR of HDR codes is read from the video (tc-plan §4.5, D13).
+// SDR of HDR codes is read from the video (tc-plan §4.5, D13) - of BT.2020 / BT.709 ones: under other primaries (P3) the video has none yet.
 void RequireFolderColour(const Manifest& m, DynamicRange mode, bool sdrPreset, const std::string& where) {
     const std::string cs = m.colorspace.empty() ? std::string("srgb") : m.colorspace;
     const std::string held = m.primaries.empty() ? cs : cs + " / " + m.primaries;
@@ -458,10 +458,14 @@ void RequireFolderColour(const Manifest& m, DynamicRange mode, bool sdrPreset, c
         return;
     }
     if (hdr) {
-        if (sdrPreset || mode == DynamicRange::Sdr)
-            Throw(where + ": the pass holds the HDR codes " + held + " as they are, and a pass is not converted - SDR from HDR is read from the "
-                          "video: export --input <video> --preset comfyui (or --dynamic-range sdr)");
-        return;
+        if (!sdrPreset && mode != DynamicRange::Sdr) return;
+        // review r1 of TC-2: under other primaries (P3) the video has no SDR reading either (ResolveExportColour's OtherGamut refusal)
+        if (!m.primaries.empty() && m.primaries != "bt2020" && m.primaries != "bt709")
+            Throw(where + ": the pass holds the HDR codes " + held + " as they are, and HDR under primaries " + m.primaries +
+                  " has no SDR reading yet - it comes with HDR results (a later version); export its codes as they are without " +
+                  (!sdrPreset ? "--dynamic-range sdr" : mode == DynamicRange::Sdr ? "the comfyui preset and --dynamic-range sdr" : "the comfyui preset"));
+        Throw(where + ": the pass holds the HDR codes " + held + " as they are, and a pass is not converted - SDR from HDR is read from the "
+                      "video: export --input <video> --preset comfyui (or --dynamic-range sdr)");
     }
     // wide gamut, log
     if (mode == DynamicRange::Hdr)

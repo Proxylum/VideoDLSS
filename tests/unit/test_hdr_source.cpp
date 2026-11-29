@@ -1156,6 +1156,8 @@ TEST_CASE("Processing notes: above 1000 nits for PQ only, 12 bits, full range, S
     CHECK(keys({pq, std::nullopt, std::nullopt, 16}) == Keys{"convert.to_sdr", "convert.twelve_bit"});
     CHECK(keys({pq, std::nullopt, std::nullopt, 0}) == Keys{"convert.to_sdr"});  // the depth not known: no note
     CHECK(keys({Tags(9, 9, 16, 2)}) == Keys{"convert.to_sdr", "convert.full_range"});
+    // processing keeps it; the tag is the file's (ProRes, MOV's nclc and AVI keep no range: encode.range_lost) - not claimed here
+    CHECK(notesOf({Tags(9, 9, 16, 2)})[1].text == "the source is full range: processing keeps it (a codec or container that keeps no range is warned of)");
 
     // NR's input curve: not applied to SDR from HDR - said when another one than srgb was asked
     const nlohmann::json nrPq = {{"input_transfer", "pq"}}, nrSrgb = {{"input_transfer", "srgb"}}, nrDefault = nlohmann::json::object();

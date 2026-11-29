@@ -1040,7 +1040,17 @@ TEST_CASE("Encoding refuses a final pass of another domain before any file", "[i
     // an SDR source: its own pass as before, one of a source that is not SDR refused
     CHECK(encode(pass("sdr_sdr1", "srgb", "bt709", "yuv420p10+c.pq.sdr1"), sdr, "sdr_sdr1.mkv") ==
           "process: color_sr holds srgb / bt709 colour of a source that is not SDR, this source reads as SDR - recompute it");
-    CHECK(encode(pass("sdr_before", "srgb", "", ""), sdr, "sdr.mkv").empty());
+    {  // its own, encoded as before (review r1 of TC-2: into a file of its own, not over the source): 4 frames of the pass's grey 0.5
+        EncodeReport r;
+        REQUIRE_NOTHROW(r = EncodePassToVideo(pass("sdr_before", "srgb", "", ""), sdr, dir / "sdr_before.mkv", es));
+        CHECK(r.frames == 4);
+        const YuvSample s = SampleAt(dir / "sdr_before.mkv", 3, 32, 24);
+        const double unit = std::ldexp(1.0, s.bitDepth - 8);  // a code of 8 bits at the result's depth
+        INFO(s.codes << " at " << s.bitDepth << " bits");
+        CHECK(std::fabs(s.codes.y - (16.0 + 219.0 * 0.5) * unit) <= unit);  // limited range, Y' 0.5
+        CHECK(std::fabs(s.codes.cb - 128.0 * unit) <= unit);
+        CHECK(std::fabs(s.codes.cr - 128.0 * unit) <= unit);
+    }
 }
 
 // I14 (tc-plan §7.2): the result of processing a PQ source is checked back for its colour as a passthrough is - a codec option that
@@ -1059,7 +1069,8 @@ TEST_CASE("A processed PQ result is checked back", "[integration][hdr][sdr1][pro
 }
 
 // I17 (tc-plan §7.2, ред. №1): frames of a PQ source turning SDR (ProRes headers 1/1/1 from frame 6) stop its processing at frame 6 -
-// (1) every stage that decodes them, in .mov and .mkv, before a result; (2) the encode checks only the frames of its result: a pass of 4
+// (1) every stage that decodes them, in .mov and .mkv, before a result and leaving no pass cut there (the same run stops again: review r1
+// of TC-2); (2) the encode checks only the frames of its result: a pass of 4
 // or 6 frames reused for the whole clip is encoded although the decoder goes on past it for the audio, 7 frames stop the stage;
 // (3) a direct encode of a full pass over such a source stops at frame 6. A legacy source keeps its warning (test_hdr_passthrough).
 TEST_CASE("Frames turning SDR stop processing of a PQ source at the first SDR frame; the encode checks the result's frames only",
@@ -1081,9 +1092,18 @@ TEST_CASE("Frames turning SDR stop processing of a PQ source at the first SDR fr
             for (const char* p : {"nr.backend=stub", "fg.backend=blend", "fg.multiplier=2"}) ApplyParamSpec(o.stages, p);
             for (auto& st : o.stages) st.enabled = st.name == stage;
             // the stage's ColourClassChanged, as process says a stage's error
-            CHECK_THROWS_WITH(RunProcess(o), ContainsSubstring("process: stage '" + std::string(stage) + "' failed: " + stage + ": frame 6 and on are SDR"));
+            const std::string stops = "process: stage '" + std::string(stage) + "' failed: " + stage + ": frame 6 and on are SDR";
+            CHECK_THROWS_WITH(RunProcess(o), ContainsSubstring(stops));
             CHECK_FALSE(std::filesystem::exists(o.output));
             CHECK_FALSE(std::filesystem::exists(PartialResultPath(o.output)));
+            // review r1 of TC-2: the pass cut at frame 6 is not left behind - in .mkv (no frame count) the same run again would adopt it and
+            // encode a result of 6 frames; it stops again
+            for (const auto& family : StageFamilyPasses(stage)) {
+                INFO(family);
+                CHECK_FALSE(Manifest::Exists(o.passesRoot / family));
+            }
+            CHECK_THROWS_WITH(RunProcess(o), ContainsSubstring(stops));
+            CHECK_FALSE(std::filesystem::exists(o.output));
         }
     }
     // (2) an MKV (no frame count): a short pass is taken whole, the encode decodes the source on for its audio
@@ -1373,8 +1393,9 @@ TEST_CASE("Into AVI: wide gamut refused before any stage, SDR from HDR written w
 // I21 (tc-plan §4.5, §7.2): export of a PQ clip writes its codes as they are by default and with --dynamic-range hdr (pq / bt2020: the
 // frames of the codes' decode bit for bit), SDR BT.709 from HDR with --dynamic-range sdr and the comfyui preset (srgb / bt709: the frames of
 // Colour()); a wide-gamut source has no SDR; --matrix bt2020 is taken; the export of a source turning SDR stops at its first SDR frame.
-// A pass folder is exported as it holds: its pq codes are not turned into SDR (D13), an SDR one has no HDR codes, a wide one no SDR. The
-// SDR source's manifest is TC-1's guard I28 (test_sdr_guards.cpp).
+// A pass folder is exported as it holds: its pq codes are not turned into SDR (D13; under P3 without the hint to the video, which has no SDR
+// of them either: review r1 of TC-2), an SDR one has no HDR codes, a wide one no SDR. The SDR source's manifest is TC-1's guard I28
+// (test_sdr_guards.cpp).
 TEST_CASE("export of PQ: codes by default, SDR for comfyui and --dynamic-range sdr, --matrix bt2020", "[integration][hdr][sdr1][cli][export]") {
     const auto dir = Dir("export");
     const auto pq = PqFfv1(dir, "pq.mkv");
@@ -1394,6 +1415,7 @@ TEST_CASE("export of PQ: codes by default, SDR for comfyui and --dynamic-range s
         CHECK(r.code != 0);
         CHECK_THAT(r.out, ContainsSubstring(text));
         CHECK_FALSE(std::filesystem::exists(dir / name / Manifest::kFileName));
+        return r.out;
     };
     // the frames of `clip` decoded by the product with `decode`, against the export in `folder`: bit for bit (both F16)
     auto sameFrames = [&](const std::filesystem::path& clip, const std::filesystem::path& folder, const ColorInfo& decode) {
@@ -1471,6 +1493,26 @@ TEST_CASE("export of PQ: codes by default, SDR for comfyui and --dynamic-range s
                                                   "read from the video: export --input <video> --preset comfyui (or --dynamic-range sdr)";
     refused("from_codes_comfy", {"export", "--from-dir", codes, "--preset", "comfyui"}, hint);
     refused("from_codes_sdr", {"export", "--from-dir", codes, "--dynamic-range", "sdr"}, hint);
+    {  // pq codes under other primaries (P3, export's codes of a 9/12/16 source): the video has no SDR of them either - no hint to it
+        ColourPassSpec p3Spec;
+        p3Spec.kind = PassKind::ColorSource;
+        p3Spec.colorspace = "pq";
+        p3Spec.primaries = "smpte432";
+        const std::string p3 = WriteColourPass(dir / "p3_pass", p3Spec).string();
+        const std::string p3Held = "export: " + p3 + ": the pass holds the HDR codes pq / smpte432 as they are, and HDR under primaries smpte432 has "
+                                                      "no SDR reading yet - it comes with HDR results (a later version); export its codes as they are without ";
+        CHECK_THAT(refused("from_p3_comfy", {"export", "--from-dir", p3, "--preset", "comfyui"}, p3Held + "the comfyui preset"),
+                   !ContainsSubstring("export --input <video>"));
+        CHECK_THAT(refused("from_p3_sdr", {"export", "--from-dir", p3, "--dynamic-range", "sdr"}, p3Held + "--dynamic-range sdr"),
+                   !ContainsSubstring("export --input <video>"));
+        refused("from_p3_both", {"export", "--from-dir", p3, "--preset", "comfyui", "--dynamic-range", "sdr"},
+                p3Held + "the comfyui preset and --dynamic-range sdr");
+        p3Spec.primaries = "bt709";  // PQ under BT.709 primaries has an SDR reading: the hint to the video
+        const std::string pq709 = WriteColourPass(dir / "pq709_pass", p3Spec).string();
+        refused("from_pq709_comfy", {"export", "--from-dir", pq709, "--preset", "comfyui"},
+                "export: " + pq709 + ": the pass holds the HDR codes pq / bt709 as they are, and a pass is not converted - SDR from HDR is read from "
+                                     "the video: export --input <video> --preset comfyui (or --dynamic-range sdr)");
+    }
     {
         const CliRun r = RunAll({"export", "--from-dir", codes, "-o", (dir / "from_codes").string(), "--format", "png16"}, dir / "from_codes.log");
         INFO(r.out);
@@ -1529,7 +1571,8 @@ TEST_CASE("export of PQ: codes by default, SDR for comfyui and --dynamic-range s
 // I22 (tc-plan §4.5, §7.2, D9): compare reads a video in its domain - a PQ one as its codes (MeasureDecode), not as SDR from HDR. Against
 // its own export (the codes in half floats) the frames agree to the rounding of F16 (PSNR >= 70 dB: compare reads the video in F32, so
 // never infinite); against its SDR from HDR the domains differ - a warning and a low PSNR. Y weighs PQ codes by BT.709: said. The JSON
-// names the domains (two SDR sources keep their JSON: TC-1's guard I30); SDR BT.709 from HDR and an SDR video are one domain.
+// names the domains (two SDR sources keep their JSON: TC-1's guard I30); SDR BT.709 from HDR and an SDR video are one domain, an SDR video
+// and the codes of a wide gamut (one colorspace, other primaries) two.
 TEST_CASE("compare measures codes: PQ against its exported codes agree, against SDR warns", "[integration][hdr][sdr1][cli][compare]") {
     const auto dir = Dir("compare");
     const auto pq = PqFfv1(dir, "pq.mkv");
@@ -1576,6 +1619,14 @@ TEST_CASE("compare measures codes: PQ against its exported codes agree, against 
     CHECK_THAT(sdrPair.out, !ContainsSubstring(warning));
     CHECK_THAT(sdrPair.out, !ContainsSubstring("luma:"));
     CHECK(domains(pj, "srgb", "", "srgb", "bt709", true));
+    // one colorspace, other primaries (review r1 of TC-2): an SDR video against a wide-gamut export (srgb / bt2020) - two domains
+    const auto wide = PqFfv1(dir, "wide.mkv", {}, Tags(9, 9, 1));
+    REQUIRE(RunAll({"export", "-i", wide.string(), "-o", (dir / "wide").string()}, dir / "wide.log").code == 0);
+    const auto [widePair, wj] = compare(sdrClip.string(), (dir / "wide").string(), "wide_pair");
+    CHECK_THAT(widePair.out, ContainsSubstring("compare: --ref holds srgb and --test srgb / bt2020"));
+    CHECK_THAT(widePair.out, ContainsSubstring(warning));
+    CHECK_THAT(widePair.out, !ContainsSubstring("luma:"));  // no pq / hlg codes
+    CHECK(domains(wj, "srgb", "", "srgb", "bt2020", false));
     // ICtCp: its codes nothing reads - compared as before (the SDR reading), no domain in its JSON
     const auto ictcp = PqFfv1(dir, "ictcp.mkv", {}, Tags(14, 9, 16)).string();
     const auto [ict, ij] = compare(ictcp, ictcp, "ictcp");

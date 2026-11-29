@@ -17,7 +17,7 @@ inline std::string StageSourceFormat(const VideoStreamInfo& info, const std::str
 }
 
 // TASK-0082 (HDR step TC-2): the colour of a colour stage (upscale, nr, fg) from the source's plan - one rule for RunUpscale, RunNr and
-// RunFg, whoever calls them (process, the stage commands, the GUI's «Запустить стадию»):
+// RunFg, whoever calls them (process, the stage commands, the GUI's «Запустить отдельно»):
 // - `color`: how the frames are read - Colour(), which throws ColourUnsupported for a source whose processing stops;
 // - `passColour`: what the colour pass holds - the manifest's colorspace / primaries ({srgb, ""} on the SDR path);
 // - `videoColor` / `videoTags`: how the preview video is encoded and tagged - ResultEncode() / EncodeTags() off the SDR path; on it none

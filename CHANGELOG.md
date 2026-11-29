@@ -34,7 +34,8 @@
   - `export` HDR-видео по умолчанию пишет коды PQ/HLG как есть (`colorspace` `pq`/`hlg` и `primaries`; широкий охват и лог — коды
     под тегами), SDR из HDR — с `--dynamic-range sdr` или пресетом `comfyui`; `--dynamic-range hdr` — только коды;
     `stage_params.dynamic_range` пишется только не у SDR (SDR-манифест прежний); `--matrix bt2020`. Папка кодов pq/hlg в SDR не
-    экспортируется — подсказка `export --input <video> --preset comfyui`;
+    экспортируется — подсказка `export --input <video> --preset comfyui` (при ином охвате, P3, — что его SDR появится вместе с
+    HDR-результатом);
   - `compare` меряет видео в его кодах: HDR-видео и его коды сходятся, стороны разных доменов дают предупреждение, у кодов
     pq/hlg — строка о весах BT.709, в JSON — `domain` (у двух SDR-сторон всё прежнее);
   - `dlssvid info` печатает, что даёт обработка (`processing:`), строка `video:` у HDR — матрица по тегу (`bt2020`);

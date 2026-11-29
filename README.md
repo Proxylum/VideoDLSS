@@ -405,7 +405,7 @@ is refused for an SDR, wide-gamut or log source (and with comfyui), `sdr` and co
 wide gamut, log); a source whose processing stops (a matrix, layers that disagree) is refused in every mode.
 `stage_params.dynamic_range` records the mode (not for an SDR source, whose manifest stays as it was); `--matrix bt2020` is taken. A
 pass folder is exported as it is: a folder of pq / hlg codes is refused for SDR with the hint `export --input <video> --preset
-comfyui`. `compare` measures a video in its codes, so an HDR video and its exported codes agree; sides of different domains (an HDR
+comfyui` (under other primaries, P3, with the note that their SDR comes with HDR results). `compare` measures a video in its codes, so an HDR video and its exported codes agree; sides of different domains (an HDR
 video against an SDR result) are warned of - PSNR then measures the difference of the domains -, a side of pq / hlg codes adds a line
 that Y weighs them by BT.709, and `--json` names both domains (not for two SDR sides, which keep the old warning and JSON).
 

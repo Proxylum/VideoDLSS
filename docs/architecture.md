@@ -823,8 +823,10 @@ dlssvid process ── ProcessRunner::RunProcess ── depth ─▶ flow ─▶
   - остальное — стоп (`ColourStop`; правило одно — `ProcessStopOf`, его берут `ResolveColor` и подсказка карточки «Источник»):
     `OtherGamut` (PQ / HLG при ином охвате, P3), `Matrix` (10 / 14, а вне legacy-пути — матрица не из {1, 2, 5, 6, 9}),
     `LayersDiffer` (класс SDR вне legacy-пути: кадры SDR под HDR-параметрами кодека), `DolbyVisionIpt` и `RgbHdr` (и сквозной
-    режим), `NoContainerTags`. Роли обработки бросают `ColourUnsupported`, `Prepare` и команды отказывают до хэша; `codes` — стоп
-    чтения кодов как есть (`export`) — у всех стопов, кроме `OtherGamut`.
+    режим). Роли обработки бросают `ColourUnsupported`, `Prepare` и команды отказывают до хэша; `codes` — стоп чтения кодов как
+    есть (`export`) — у стопов всего (`DolbyVisionIpt`, `RgbHdr`), `Matrix` и `LayersDiffer`, то есть у всех стопов плана, кроме
+    `OtherGamut`. `NoContainerTags` — не стоп плана: им отказывают по контейнеру результата `PlanPassthroughColour` /
+    `PlanResultColour` (`core/pipeline/ResultColour`).
 
   Сквозной режим пишет `PassthroughTags()` / `PassthroughMeta()` — эффективные теги и записи (`PlanPassthroughColour`,
   `core/pipeline/ResultColour`; `VideoEncoder::Options::hdr`, `ContainerColorCapsFor`; сверка — `ResultExpectation::color`).
