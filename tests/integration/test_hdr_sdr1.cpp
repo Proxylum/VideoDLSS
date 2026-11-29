@@ -1926,7 +1926,11 @@ TEST_CASE("export of PQ: codes by default, SDR for comfyui and --dynamic-range s
                                                    "no SDR reading yet - it comes with HDR results (a later version); export its codes as they are "
                                                    "without the comfyui preset"),
                    !ContainsSubstring("export --input <video>"));
+        exportedFrom("from_hlg_p3_auto", hlgP3Dir, {}, "hlg", "smpte432");  // review r11: the codes under P3 go as they are
     }
+    // review r11 of TC-2: the P3 codes folder exports as it holds (auto, hdr) - only SDR from it is refused
+    exportedFrom("from_p3_auto", (dir / "p3_pass").string(), {}, "pq", "smpte432");
+    exportedFrom("from_p3_hdr", (dir / "p3_pass").string(), {"--dynamic-range", "hdr"}, "pq", "smpte432");
     exportedFrom("from_codes_hdr", codes, {"--dynamic-range", "hdr"}, "pq", "bt2020");
     exportedFrom("from_wide", wideDir, {}, "srgb", "bt2020");  // not turned into SDR, not refused
     exportedFrom("from_log", logDir, {}, "log", "bt2020");
@@ -2019,6 +2023,16 @@ TEST_CASE("compare measures codes: PQ against its exported codes agree, against 
     CHECK_THAT(sdrPair.out, !ContainsSubstring(warning));
     CHECK_THAT(sdrPair.out, !ContainsSubstring("luma:"));
     CHECK(domains(pj, "srgb", "", "srgb", "bt709", true));
+    // review r11: the same pair the other way round - bt709 against unsaid is one domain from either side
+    const auto [sdrPairBack, pbj] = compare((dir / "sdr").string(), sdrClip.string(), "sdr_pair_back");
+    CHECK_THAT(sdrPairBack.out, !ContainsSubstring(warning));
+    CHECK(domains(pbj, "srgb", "bt709", "srgb", "", true));
+    // review r11: two videos, one off the SDR path (PQ against SDR): the domains are warned of, not the matrices - retagging would not help
+    const auto [videos, vj] = compare(p, sdrClip.string(), "videos");
+    CHECK_THAT(videos.out, ContainsSubstring(warning));
+    CHECK_THAT(videos.out, !ContainsSubstring("decode with different colour matrices"));
+    CHECK_THAT(videos.out, ContainsSubstring("luma:        Y weighs the pq codes by BT.709"));
+    CHECK(domains(vj, "pq", "bt2020", "srgb", "", false));
     // one colorspace, other primaries (review r1 of TC-2): an SDR video against a wide-gamut export (srgb / bt2020) - two domains
     const auto wide = PqFfv1(dir, "wide.mkv", {}, Tags(9, 9, 1));
     REQUIRE(RunAll({"export", "-i", wide.string(), "-o", (dir / "wide").string()}, dir / "wide.log").code == 0);

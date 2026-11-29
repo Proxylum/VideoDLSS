@@ -196,7 +196,9 @@ struct NrRunResult {
 };
 // Decodes from wherever the decoder stands (the CLI seeks for --start) and runs at most maxFrames frames through the stage. A frame of
 // another colour class than the plan's stops it (ColourClassChanged) with what it wrote of color_nr removed (WithoutClassChangeDebris,
-// stages/StageColour.h).
+// stages/StageColour.h) - on frames read from the first one only (a skip of up to kSequentialSeekFrames reads on as well): after a real
+// seek (--start further in, the GUI's NR preview without color_sr) the decoder does not watch the class, and such frames are read by the
+// plan's colour.
 NrRunResult RunNr(VideoDecoder& decoder, D3D12Device& device, NrStageOptions options, int64_t maxFrames = -1, const std::function<void(int64_t)>& progress = {},
       const nlohmann::json& params = nlohmann::json::object());
 // Frames from..from+count-1 with the colour from options.colorDir by index, the video not decoded (PR-10: dlssvid nr --start with
