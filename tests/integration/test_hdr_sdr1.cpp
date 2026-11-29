@@ -3,7 +3,9 @@
 // in, the same codes out, the tags and records as given - before any test reads the product's numbers off them. CPU cases on FFV1 / ProRes.
 // Then the colour stages (upscale, nr, fg) on WARP: their passes and previews, what colour pass they read, NR's input curve, the colour
 // token the fg child checks. Then the guides (depth, flow, scenes): the SDR picture they read, the labels of the standalone commands and
-// of `dlssvid scenes` that `process` reuses, the stop at a frame of another class.
+// of `dlssvid scenes` that `process` reuses, the stop at a frame of another class. Then `process` itself: the result's colour and its
+// check back, the labels it reuses and retires passes by, the encode's refusals, the notes of what processing does, the inputs of a
+// stage off, the containers without colour tags.
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
@@ -27,10 +29,15 @@
 #include "convert/ColorPlan.h"
 #include "convert/SceneCut.h"
 #include "gpu/D3D12Device.h"
+#include "io/ResultFile.h"
 #include "io/VideoDecoder.h"
+#include "io/VideoEncoder.h"
 #include "passes/Manifest.h"
+#include "passes/PassImage.h"
 #include "passes/PassSequence.h"
 #include "passes/ScenesPass.h"
+#include "pipeline/PassFingerprint.h"
+#include "pipeline/PassVersions.h"
 #include "pipeline/ProcessRunner.h"
 #include "pipeline/SettingsNote.h"
 #include "stages/depth/DepthStage.h"
@@ -98,9 +105,10 @@ bool Near(const YuvCodes& a, const YuvCodes& b, int tol) {
 // thumbnail's grey table maps Y' alone: its scores are the SDR render's on greys only, tc-plan R7)
 constexpr int kPqCutLevels[] = {450, 460, 573, 580, 200, 200, 723, 715};
 const std::vector<int64_t> kPqCuts = {2, 4, 6};
-std::filesystem::path PqCutsClip(const std::filesystem::path& path) {
+std::filesystem::path PqCutsClip(const std::filesystem::path& path, DisplayOrientation turn = {}) {
     ClipSpec spec = PqFfv1Spec();
     spec.frames = static_cast<int>(std::size(kPqCutLevels));
+    spec.orientation = turn;
     return WriteFlatClipWith(path, spec, [](int64_t i) { return FlatPicture{YuvCodes{kPqCutLevels[i], 512, 512}, {}}; });
 }
 
@@ -128,6 +136,21 @@ const ProcessStageReport& Report(const ProcessResult& r, const std::string& name
     for (const auto& st : r.stages)
         if (st.name == name) return st;
     throw std::runtime_error("no report for " + name);
+}
+
+// a plan's note of `key` (nullptr: none)
+const PlanNote* NoteOf(const std::vector<PlanNote>& notes, const std::string& key) {
+    for (const PlanNote& n : notes)
+        if (n.key == key) return &n;
+    return nullptr;
+}
+bool HasKey(const std::vector<PlanNote>& notes, const std::string& key) { return NoteOf(notes, key) != nullptr; }
+// any note of scope "convert" (what processing does)
+bool HasConvert(const std::vector<PlanNote>& notes) {
+    return std::any_of(notes.begin(), notes.end(), [](const PlanNote& n) { return n.key.rfind("convert.", 0) == 0; });
+}
+bool Has(const std::vector<std::string>& v, const std::string& part) {
+    return std::any_of(v.begin(), v.end(), [&](const std::string& s) { return s.find(part) != std::string::npos; });
 }
 
 }  // namespace
@@ -418,17 +441,24 @@ TEST_CASE("NR and FG refuse a colour pass of another domain with what to recompu
 }
 
 // I16 (tc-plan §7.2): asked for the PQ input curve, NR on a PQ source takes the SDR BT.709 it is given as SDR - the curve would bend the
-// 203-nit grey (V' 0.9039) to white - and says so: the manifest names what was applied and what was asked, the settings note both. The
-// plan's note (convert.nr_curve_not_applied) comes with the processing notes (tc-plan §4.1; plan step 6, I23).
+// 203-nit grey (V' 0.9039) to white - and says so: the manifest names what was applied and what was asked, the settings note both, the
+// plan and the result the processing note (convert.nr_curve_not_applied).
 TEST_CASE("NR with input transfer PQ on a PQ clip applies no curve and says so in manifest, note and plan", "[integration][hdr][sdr1]") {
     const auto dir = Dir("nr_pq");
     const auto clip = WriteFlatClip(dir / "pq.mkv", PqFfv1Spec(), FlatPicture{kGrey573, {}});
     const auto passes = dir / "passes";
-    const CliRun r = RunAll({"process", "-i", clip.string(), "-o", (dir / "out.mkv").string(), "--passes", passes.string(), "--warp", "--stages", "nr", "--param",
-                             "nr.backend=stub", "--param", "nr.intensity=0", "--param", "nr.input_transfer=pq", "--codec", "ffv1"},
-                            dir / "run.log");
+    const std::vector<std::string> args{"process", "-i", clip.string(), "-o", (dir / "out.mkv").string(), "--passes", passes.string(), "--warp", "--stages", "nr", "--param",
+                                        "nr.backend=stub", "--param", "nr.intensity=0", "--param", "nr.input_transfer=pq", "--codec", "ffv1"};
+    std::vector<std::string> planArgs = args;
+    planArgs.push_back("--plan");
+    const CliRun plan = RunAll(planArgs, dir / "plan.log");
+    INFO(plan.out);
+    REQUIRE(plan.code == 0);
+    CHECK_THAT(plan.out, ContainsSubstring("note: convert: nr: the input transfer pq is not applied - its frames are SDR BT.709 from HDR already"));
+    const CliRun r = RunAll(args, dir / "run.log");
     INFO(r.out);
     REQUIRE(r.code == 0);
+    CHECK_THAT(r.out, ContainsSubstring("warning:     nr: the input transfer pq is not applied"));
     const nlohmann::json j = ReadJson(passes / "color_nr" / Manifest::kFileName);
     CHECK(j["stage_params"]["tonemap"].dump() ==
           R"({"curve":"passthrough","exposure_ev":0.0,"input_transfer":"srgb","input_transfer_asked":"pq","input_transfer_note":"not applied: HDR source"})");
@@ -730,6 +760,642 @@ TEST_CASE("Depth flow and scenes of a PQ source stop at its first SDR frame", "[
         VideoDecoder d(clip);
         CHECK_NOTHROW(run(d, 6));
     }
+}
+
+// ---- process: the result's colour, the labels, the encode's refusals, the notes, the inputs of a stage off ----
+
+// I4 (tc-plan §7.2, §15.8): bicubic on a PQ clip writes SDR BT.709 - tagged 1/1/1 with the source's range, the 203-nit grey at Y'10 856,
+// BT.2020 red through G1 at 463/420/822; under BT.709 primaries (a 1/16/1 clip: no gamut step) 172/452/772 at 232/419/916. The source's
+// 4000-nit records are not written - they make a note, and the grey stays where the 1000-nit peak puts it (the peak is not MaxCLL).
+TEST_CASE("bicubic on PQ FFV1 writes SDR BT.709", "[integration][hdr][sdr1][process]") {
+    const auto dir = Dir("bicubic_pq");
+    ClipHdr hdr;
+    hdr.mastering = Mastering(4000);
+    hdr.light = Cll{4000, 400};
+    const auto clip = WriteFlatClip(dir / "pq.mkv", PqFfv1Spec(hdr), FlatPicture{kGrey573, {CodePatch{32, 0, 32, 48, kRed2020}}});
+    ProcessOptions o = OnlyStages(clip, dir / "passes", {"upscale"});
+    o.settingsNote = false;
+    const ProcessPlan plan = PlanProcess(o);
+    CHECK(HasKey(plan.warnings, "convert.to_sdr"));
+    CHECK(HasKey(plan.warnings, "convert.above_1000"));
+    const ProcessResult r = RunProcess(o);
+    CHECK(Has(r.warnings, "the result is SDR BT.709 from HDR PQ"));
+    CHECK(Has(r.warnings, "brighter than 1000 nits"));
+    const StreamSummary s = Summarize(o.output);
+    CHECK(s.colorSpace == 1);
+    CHECK(s.colorPrimaries == 1);
+    CHECK(s.colorTrc == 1);
+    CHECK(s.colorRange == 1);
+    CHECK_FALSE(s.hdr.mdcv);  // SDR: the source's records are not the result's
+    CHECK_FALSE(s.hdr.cll);
+    CHECK(FrameColors(o.output)[0] == Tags(1, 1, 1, 1));
+    REQUIRE(s.width == 128);
+    REQUIRE(s.height == 96);
+    for (const int64_t frame : {0, 3}) {
+        INFO("frame " << frame);
+        const YuvSample grey = SampleAt(o.output, frame, 32, 48), red = SampleAt(o.output, frame, 96, 48);
+        CHECK(grey.bitDepth == 10);
+        INFO("grey " << grey.codes << ", red " << red.codes);
+        CHECK(Near(grey.codes, YuvCodes{856, 512, 512}, 1));
+        CHECK(std::abs(red.codes.y - 463) <= 1);
+        CHECK(std::abs(red.codes.cb - 420) <= 2);
+        CHECK(std::abs(red.codes.cr - 822) <= 2);
+    }
+    const Manifest m = Manifest::Load(o.passesRoot / "color_sr");
+    CHECK(m.colorspace == "srgb");
+    CHECK(m.primaries == "bt709");
+    CHECK(m.sourceFormat == "yuv420p10+c.pq.sdr1");
+
+    // PQ under BT.709 primaries: no gamut step
+    const auto clip709 = WriteFlatClip(dir / "pq709.mkv", PqFfv1Spec({}, Tags(1, 1, 16)), FlatPicture{kGrey573, {CodePatch{32, 0, 32, 48, {172, 452, 772}}}});
+    ProcessOptions o709 = OnlyStages(clip709, dir / "passes709", {"upscale"});
+    o709.settingsNote = false;
+    RunProcess(o709);
+    CHECK(FrameColors(o709.output)[0] == Tags(1, 1, 1, 1));
+    const YuvSample red709 = SampleAt(o709.output, 1, 96, 48);
+    INFO("red " << red709.codes);
+    CHECK(std::abs(red709.codes.y - 232) <= 1);
+    CHECK(std::abs(red709.codes.cb - 419) <= 2);
+    CHECK(std::abs(red709.codes.cr - 916) <= 2);
+}
+
+// I5 (tc-plan §7.2): HLG said by the ProRes frame headers over colr 14 (class HLG, raw class wide gamut: not mixed signalling) is
+// processed as HLG - signal 0.75 (203 nits) at Y'10 855.
+TEST_CASE("HLG from the ProRes frame header over colr 14 is processed as HLG", "[integration][hdr][sdr1][process]") {
+    const auto dir = Dir("hlg_header");
+    const auto clip = WriteFlatClip(dir / "hlg.mov", HlgProResSpec(), FlatPicture{{721, 512, 512}, {}});
+    {
+        VideoDecoder probe(clip);
+        REQUIRE(probe.Info().color.cls == SourceClass::Hlg);
+        CHECK(probe.Info().color.rawCls == SourceClass::Wide);
+        const ColorPlan cp = ResolveColor(probe.Info());
+        CHECK(cp.process == ColourStop::None);
+        CHECK(cp.ColourToken() == "c.hlg.sdr1");
+    }
+    ProcessOptions o = OnlyStages(clip, dir / "passes", {"upscale"});
+    o.settingsNote = false;
+    const ProcessPlan plan = PlanProcess(o);
+    CHECK(HasKey(plan.warnings, "convert.to_sdr"));
+    CHECK_FALSE(HasKey(plan.warnings, "source.layers_differ"));
+    RunProcess(o);
+    CHECK(FrameColors(o.output)[0] == Tags(1, 1, 1, 1));
+    CHECK_FALSE(Summarize(o.output).hdr.mdcv);
+    for (const int64_t frame : {0, 3}) {
+        const YuvSample grey = SampleAt(o.output, frame, 64, 48);
+        INFO("frame " << frame << ": " << grey.codes);
+        CHECK(Near(grey.codes, YuvCodes{855, 512, 512}, 1));
+    }
+    CHECK(Manifest::Load(o.passesRoot / "color_sr").sourceFormat == "yuv422p10+c.hlg.sdr1");
+}
+
+// I6 (tc-plan §7.2): wide gamut (9/9/1) and a log curve (9/9/9) are processed as their codes under their tags - the colour pass holds
+// the codes read by the matrix of their tag, BT.2020 (by the height a 48-line frame would read BT.601), bit for bit: a flat frame keeps
+// its value through bicubic. The result is tagged as its passthrough would be (WrittenTags), the codes back within a code.
+TEST_CASE("Wide 9/9/1 and log 9/9/9 are processed as codes under their tags", "[integration][hdr][sdr1][process]") {
+    const auto dir = Dir("codes");
+    struct Case {
+        const char* name;
+        RawTags tags;
+        SourceClass cls;
+        const char* colorspace;
+        const char* label;
+    };
+    for (const Case& c : {Case{"wide", Tags(9, 9, 1), SourceClass::Wide, "srgb", "yuv420p10+c.2020"},
+                          Case{"log", Tags(9, 9, 9), SourceClass::Log, "log", "yuv420p10+c.log"}}) {
+        INFO(c.name);
+        ClipSpec spec = Small();
+        spec.color = c.tags;
+        const YuvCodes codes{600, 400, 700};
+        const auto clip = WriteFlatClip(dir / (std::string(c.name) + ".mkv"), spec, FlatPicture{codes, {}});
+        VideoDecoder probe(clip);
+        REQUIRE(probe.Info().color.cls == c.cls);
+        ProcessOptions o = OnlyStages(clip, dir / (std::string(c.name) + "_passes"), {"upscale"});
+        o.settingsNote = false;
+        CHECK_FALSE(HasKey(PlanProcess(o).warnings, "convert.to_sdr"));
+        RunProcess(o);
+        const Manifest m = Manifest::Load(o.passesRoot / "color_sr");
+        CHECK(m.colorspace == c.colorspace);
+        CHECK(m.primaries == "bt2020");
+        CHECK(m.sourceFormat == c.label);
+        const PassImage pass = PassReader::Open(o.passesRoot / "color_sr").ReadFrame(0);
+        const CpuFrame decoded = DecodeAll(clip)[0];
+        const PassImage byTag = YuvToRgb(decoded, ColorInfo{ColorMatrix::Bt2020, ColorRange::Limited}, PixelType::F16);
+        const PassImage byHeight = YuvToRgb(decoded, ColorInfoFromStream(probe.Info()), PixelType::F16);
+        bool heightDiffers = false;
+        for (size_t ch = 0; ch < 3; ++ch) {
+            INFO("channel " << ch);
+            CHECK(pass.Get(64, 48, ch) == byTag.Get(32, 24, ch));
+            heightDiffers = heightDiffers || byHeight.Get(32, 24, ch) != byTag.Get(32, 24, ch);
+        }
+        CHECK(heightDiffers);  // the precondition: the matrix by the height would be another pass
+        const RawTags written = Tags(c.tags.matrix, c.tags.primaries, c.tags.trc, 1);
+        CHECK(FrameColors(o.output)[0] == written);
+        const YuvSample back = SampleAt(o.output, 2, 64, 48);
+        INFO("back " << back.codes);
+        CHECK(Near(back.codes, codes, 1));
+    }
+}
+
+// I7 (tc-plan §7.2): every stage of a PQ project run once, the second plan reuses every pass - their labels name the role's colour
+// token, the scene list's analysis too - and a new threshold goes over the stored scores without decoding.
+TEST_CASE("A PQ project's second plan reuses every pass and the scene scores", "[integration][hdr][sdr1][process]") {
+    const auto dir = Dir("second_plan");
+    const auto clip = PqCutsClip(dir / "pq.mkv");
+    ProcessOptions o = OnlyStages(clip, dir / "passes", {"scenes", "depth", "flow", "upscale", "nr", "fg"});
+    for (const char* spec : {"nr.backend=stub", "fg.backend=blend", "fg.multiplier=2"}) ApplyParamSpec(o.stages, spec);
+    o.settingsNote = false;
+    RunProcess(o);
+    const std::filesystem::path& root = o.passesRoot;
+    const Manifest scenes = Manifest::Load(root / kScenesPass);
+    CHECK(scenes.sourceFormat == "yuv420p10+g.pq.sdr1");
+    CHECK(scenes.stageParams.at("analysis").at("source_format") == "yuv420p10+g.pq.sdr1");
+    for (const char* pass : {"depth_raw", "depth_dlss", "mv_raw", "mv_dlss"}) {
+        INFO(pass);
+        CHECK(Manifest::Load(root / pass).sourceFormat == "yuv420p10+g.pq.sdr1");
+    }
+    for (const char* pass : {"color_sr", "color_nr", "color_fg"}) {
+        INFO(pass);
+        CHECK(Manifest::Load(root / pass).sourceFormat == "yuv420p10+c.pq.sdr1");
+    }
+    const ProcessPlan again = PlanProcess(o);
+    CHECK(again.runCount == 0);
+    for (const auto& d : again.stages) {
+        INFO(d.name << ": " << d.kind << ": " << d.detail);
+        CHECK(d.action == "reuse");
+        CHECK(d.sourceFormat == (StageReadsGuideColour(d.name) ? "yuv420p10+g.pq.sdr1" : "yuv420p10+c.pq.sdr1"));
+    }
+    // another threshold: over the scores of the SDR picture - the same cuts, no decoding; the stages below keep their passes
+    ApplyParamSpec(o.stages, "scenes.threshold=0.3");
+    const ProcessPlan moved = PlanProcess(o);
+    CHECK(Decision(moved, "scenes").sceneCuts.rederive);
+    CHECK(Decision(moved, "scenes").sceneCuts.cuts == kPqCuts);
+    for (const char* name : {"depth", "flow", "upscale", "nr", "fg"}) {
+        INFO(name);
+        CHECK(Decision(moved, name).action == "reuse");
+    }
+}
+
+// I8 (tc-plan §7.2): a PQ pass labelled without a colour token (made by `process` before TC-2, fingerprinted with that label) is of
+// another reading: it goes to the history as source_changed, its diff naming both labels; an SDR source's pass under its own label stays.
+TEST_CASE("A PQ pass without a colour token goes to the history as source_changed; an SDR one stays", "[integration][hdr][sdr1][process]") {
+    const auto dir = Dir("untokened");
+    const auto pq = WriteFlatClip(dir / "pq.mkv", PqFfv1Spec(), FlatPicture{kGrey573, {}});
+    ProcessOptions o = OnlyStages(pq, dir / "passes", {"upscale"});
+    o.settingsNote = false;
+    RunProcess(o);
+    const auto sr = o.passesRoot / "color_sr";
+    Manifest m = Manifest::Load(sr);
+    REQUIRE(m.sourceFormat == "yuv420p10+c.pq.sdr1");
+    m.sourceFormat = "yuv420p10";  // as TB-2 labelled it
+    m.fingerprint = ComputeFingerprint("upscale", m.sourceHash, m.paramsCanonical, m.inputs, ToolInfo::FromJson(m.tool), m.sourceFormat).value;
+    m.Save(sr);
+    const StageDecision d = Decision(PlanProcess(o), "upscale");
+    INFO(d.kind << ": " << d.detail);
+    CHECK(d.action == "run");
+    CHECK(d.kind == "source_changed");
+    CHECK(d.diff.at("source_format") == nlohmann::json::array({"yuv420p10", "yuv420p10+c.pq.sdr1"}));
+    CHECK(d.retire);
+    const ProcessResult r = RunProcess(o);
+    const std::string retired = Report(r, "upscale").retired;
+    CHECK_FALSE(retired.empty());
+    bool inHistory = false;
+    for (const auto& v : ListPassVersions(o.passesRoot, "color_sr")) inHistory = inHistory || (!v.current && v.id == retired);
+    CHECK(inHistory);
+    CHECK(Manifest::Load(sr).sourceFormat == "yuv420p10+c.pq.sdr1");
+
+    // a 10-bit SDR source: its label holds no token - the pass of before is the pass of now
+    const auto sdr = WriteClip(dir / "sdr.mkv", Small());
+    ProcessOptions s = OnlyStages(sdr, dir / "sdr_passes", {"upscale"});
+    s.settingsNote = false;
+    RunProcess(s);
+    CHECK(Manifest::Load(s.passesRoot / "color_sr").sourceFormat == "yuv420p10");
+    CHECK(Decision(PlanProcess(s), "upscale").action == "reuse");
+}
+
+// I9 (tc-plan §7.2): a PQ source shown turned plans and encodes upright - no input read as the sideways frame, the result as shown; the
+// encode reads the turn from the label (a list: the turn, then the colour token), so a label without the turn is of the stored frame.
+TEST_CASE("A turned PQ source plans and encodes; the encode reads the turn from a labelled pass", "[integration][hdr][sdr1][process][orientation]") {
+    const auto dir = Dir("turned");
+    ClipSpec spec = PqFfv1Spec();
+    spec.orientation = {90, false};
+    const auto clip = WriteFlatClip(dir / "turned.mkv", spec, FlatPicture{kGrey573, {}});
+    ProcessOptions o = OnlyStages(clip, dir / "passes", {"upscale"});
+    o.settingsNote = false;
+    const StageDecision d = Decision(PlanProcess(o), "upscale");
+    CHECK(d.error.empty());
+    for (const auto& w : d.warnings) CHECK_THAT(w, !ContainsSubstring("боковому кадру"));
+    CHECK(d.sourceFormat == "yuv420p10+r90+c.pq.sdr1");
+    const ProcessResult r = RunProcess(o);
+    CHECK(r.outputFormat.width == 96);  // the shown 48x64, x2
+    CHECK(r.outputFormat.height == 128);
+    const auto sr = o.passesRoot / "color_sr";
+    REQUIRE(Manifest::Load(sr).sourceFormat == "yuv420p10+r90+c.pq.sdr1");
+    EncodeSettings es;
+    es.codec = "ffv1";
+    CHECK_NOTHROW(EncodePassToVideo(sr, clip, dir / "direct.mkv", es));
+    Manifest m = Manifest::Load(sr);
+    m.sourceFormat = "yuv420p10+c.pq.sdr1";  // the colour token, no turn: made from the stored frame
+    m.Save(sr);
+    CHECK_THROWS_WITH(EncodePassToVideo(sr, clip, dir / "stored.mkv", es), ContainsSubstring("made from the stored frame"));
+    CHECK_FALSE(std::filesystem::exists(dir / "stored.mkv"));
+}
+
+// I13 (tc-plan §7.2): the encode takes a colour pass of the colour this source's reading gives only - export's PQ codes, a pass of another
+// colour token, one labelled without a token and one made before HDR was read are refused before any file; an SDR source refuses a pass of
+// a source that is not SDR and takes its own as before.
+TEST_CASE("Encoding refuses a final pass of another domain before any file", "[integration][hdr][sdr1][process]") {
+    const auto dir = Dir("encode_domain");
+    const auto pq = WriteFlatClip(dir / "pq.mkv", PqFfv1Spec(), FlatPicture{kGrey573, {}});
+    const auto sdr = WriteClip(dir / "sdr.mkv", Small());
+    auto pass = [&](const char* folder, const char* colorspace, const char* primaries, const char* label) {
+        ColourPassSpec s;
+        s.colorspace = colorspace;
+        s.primaries = primaries;
+        s.sourceFormat = label;
+        return WriteColourPass(dir / folder / "color_sr", s);
+    };
+    EncodeSettings es;
+    es.codec = "ffv1";
+    // "" when it encoded, else its error - and then no file
+    auto encode = [&](const std::filesystem::path& passDir, const std::filesystem::path& clip, const char* out) {
+        try {
+            EncodePassToVideo(passDir, clip, dir / out, es);
+        } catch (const std::exception& e) {
+            CHECK_FALSE(std::filesystem::exists(dir / out));
+            return std::string(e.what());
+        }
+        CHECK(std::filesystem::exists(dir / out));
+        return std::string();
+    };
+    CHECK(encode(pass("codes", "pq", "bt2020", "yuv420p10+c.pq.sdr1"), pq, "codes.mkv") ==
+          "process: color_sr holds pq / bt2020 colour, this source reads as srgb / bt709 - recompute it");
+    CHECK(encode(pass("hlg", "srgb", "bt709", "yuv420p10+c.hlg.sdr1"), pq, "hlg.mkv") ==
+          "process: color_sr was made from another colour reading of the source (c.hlg.sdr1) than this one (c.pq.sdr1) - recompute it");
+    CHECK(encode(pass("untokened", "srgb", "bt709", "yuv420p10"), pq, "untokened.mkv") ==
+          "process: color_sr was made from another colour reading of the source (no colour token) than this one (c.pq.sdr1) - recompute it");
+    CHECK(encode(pass("before", "srgb", "", ""), pq, "before.mkv") == "process: color_sr was made before HDR and wide-gamut sources were read - recompute it");
+    CHECK(encode(pass("sdr1", "srgb", "bt709", "yuv420p10+c.pq.sdr1"), pq, "sdr1.mkv").empty());
+    CHECK(encode(pass("unlabelled", "srgb", "bt709", ""), pq, "unlabelled.mkv").empty());  // a standalone command's of before D23: its colour
+    // an SDR source: its own pass as before, one of a source that is not SDR refused
+    CHECK(encode(pass("sdr_sdr1", "srgb", "bt709", "yuv420p10+c.pq.sdr1"), sdr, "sdr_sdr1.mkv") ==
+          "process: color_sr holds srgb / bt709 colour of a source that is not SDR, this source reads as SDR - recompute it");
+    CHECK(encode(pass("sdr_before", "srgb", "", ""), sdr, "sdr.mkv").empty());
+}
+
+// I14 (tc-plan §7.2): the result of processing a PQ source is checked back for its colour as a passthrough is - a codec option that
+// rewrites the primaries (BT.2020 over the bt709 written) fails the publish and the result is not replaced.
+TEST_CASE("A processed PQ result is checked back", "[integration][hdr][sdr1][process][result]") {
+    const auto dir = Dir("checked_back");
+    const auto clip = WriteFlatClip(dir / "pq.mkv", PqFfv1Spec(), FlatPicture{kGrey573, {}});
+    ProcessOptions o = OnlyStages(clip, dir / "passes", {"upscale"});
+    o.settingsNote = false;
+    o.codecOptions = {{"color_primaries", "bt2020"}};  // an AVCodecContext option: avcodec_open2 sets it over the tags written
+    CHECK_THROWS_WITH(RunProcess(o), ContainsSubstring("its primaries is bt2020, bt709 was written"));
+    CHECK_FALSE(std::filesystem::exists(o.output));
+    o.codecOptions.clear();
+    CHECK_NOTHROW(RunProcess(o));
+    CHECK(std::filesystem::exists(o.output));
+}
+
+// I17 (tc-plan §7.2, ред. №1): frames of a PQ source turning SDR (ProRes headers 1/1/1 from frame 6) stop its processing at frame 6 -
+// (1) every stage that decodes them, in .mov and .mkv, before a result; (2) the encode checks only the frames of its result: a pass of 4
+// or 6 frames reused for the whole clip is encoded although the decoder goes on past it for the audio, 7 frames stop the stage;
+// (3) a direct encode of a full pass over such a source stops at frame 6. A legacy source keeps its warning (test_hdr_passthrough).
+TEST_CASE("Frames turning SDR stop processing of a PQ source at the first SDR frame; the encode checks the result's frames only",
+          "[integration][hdr][sdr1][process]") {
+    const auto dir = Dir("turning_sdr");
+    ClipSpec spec = Small("prores_ks", "yuv422p10le", 10);
+    spec.color = Tags(9, 9, 16);
+    spec.frameColor = [](int64_t i) { return i < 6 ? Tags(9, 9, 16) : Tags(1, 1, 1); };
+    // (1) each stage on its own
+    for (const char* ext : {".mov", ".mkv"}) {
+        const auto clip = WriteFlatClip(dir / (std::string("turning") + ext), spec, FlatPicture{kGrey573, {}});
+        {
+            VideoDecoder probe(clip);
+            REQUIRE(ResolveColor(probe.Info()).FromHdr());
+        }
+        for (const char* stage : {"scenes", "upscale", "nr", "fg"}) {
+            INFO(ext << " " << stage);
+            ProcessOptions o = OnlyStages(clip, dir / (std::string(stage) + ext + "_passes"), {stage});
+            for (const char* p : {"nr.backend=stub", "fg.backend=blend", "fg.multiplier=2"}) ApplyParamSpec(o.stages, p);
+            for (auto& st : o.stages) st.enabled = st.name == stage;
+            // the stage's ColourClassChanged, as process says a stage's error
+            CHECK_THROWS_WITH(RunProcess(o), ContainsSubstring("process: stage '" + std::string(stage) + "' failed: " + stage + ": frame 6 and on are SDR"));
+            CHECK_FALSE(std::filesystem::exists(o.output));
+            CHECK_FALSE(std::filesystem::exists(PartialResultPath(o.output)));
+        }
+    }
+    // (2) an MKV (no frame count): a short pass is taken whole, the encode decodes the source on for its audio
+    const auto mkv = dir / "turning.mkv";
+    for (const auto& [frames, stops] : {std::pair{4, false}, std::pair{6, false}, std::pair{7, true}}) {
+        INFO("frames " << frames);
+        ProcessOptions part = OnlyStages(mkv, dir / ("part" + std::to_string(frames)), {"upscale"});
+        part.settingsNote = false;
+        part.frames = frames;
+        if (stops) {
+            CHECK_THROWS_WITH(RunProcess(part), ContainsSubstring("upscale: frame 6 and on are SDR"));  // the stage decodes frame 6
+            continue;
+        }
+        REQUIRE(RunProcess(part).framesOut == frames);
+        ProcessOptions whole = part;
+        whole.frames = -1;
+        const ProcessResult w = RunProcess(whole);
+        CHECK(Report(w, "upscale").status == "reused");
+        CHECK(w.framesOut == frames);
+        CHECK(w.framesIn == 10);  // decoded past the pass
+        CHECK_FALSE(Has(w.warnings, "and on are"));
+    }
+    // (3) the encode's own check: a full colour pass over the turning source
+    ColourPassSpec full;
+    full.frames = 10;
+    full.primaries = "bt709";
+    const auto pass = WriteColourPass(dir / "full" / "color_sr", full);
+    EncodeSettings es;
+    es.codec = "ffv1";
+    try {
+        EncodePassToVideo(pass, dir / "turning.mov", dir / "direct.mkv", es);
+        FAIL("the encode did not stop at frame 6");
+    } catch (const ColourClassChanged& e) {
+        CHECK(e.change.index == 6);
+        CHECK_THAT(std::string(e.what()), ContainsSubstring("encode: frame 6 and on are SDR"));
+    }
+}
+
+// I18 (tc-plan §7.2, D11, D18): only guides on - no colour pass: a PQ source is passed through with its HDR and the as-is note, not the
+// SDR notes; a wide-gamut one with its tags. Into AVI it is refused before any stage, unless no result is written (--no-encode, the
+// GUI's upstream run of its preview).
+TEST_CASE("Only guide stages on PQ pass it through with HDR and the as-is note; into AVI refused before any stage", "[integration][hdr][sdr1][process]") {
+    const auto dir = Dir("guides_only");
+    const auto pq = WriteFlatClip(dir / "pq.mkv", PqFfv1Spec(), FlatPicture{kGrey573, {}});
+    ProcessOptions o = OnlyStages(pq, dir / "pq_passes", {"depth"});
+    o.settingsNote = false;
+    const ProcessPlan plan = PlanProcess(o);
+    CHECK(plan.finalPass.empty());
+    const PlanNote* asIs = NoteOf(plan.warnings, "encode.as_is");
+    REQUIRE(asIs);
+    CHECK(asIs->text == "no colour pass: the source is written as it is, with its HDR");
+    CHECK_FALSE(HasConvert(plan.warnings));  // no SDR is written: no convert.to_sdr
+    const ProcessResult r = RunProcess(o);
+    CHECK(Report(r, "depth").status == "ran");
+    CHECK(Has(r.warnings, "no colour pass: the source is written as it is, with its HDR"));
+    CHECK_FALSE(Has(r.warnings, "SDR BT.709 from HDR"));
+    CHECK(FrameColors(o.output)[0] == Tags(9, 9, 16, 1));  // the HDR passed through
+
+    ClipSpec wideSpec = Small();
+    wideSpec.color = Tags(9, 9, 1);
+    const auto wide = WriteFlatClip(dir / "wide.mkv", wideSpec, FlatPicture{{600, 400, 700}, {}});
+    const ProcessPlan widePlan = PlanProcess(OnlyStages(wide, dir / "wide_passes", {"depth"}));
+    const PlanNote* wideAsIs = NoteOf(widePlan.warnings, "encode.as_is");
+    REQUIRE(wideAsIs);
+    CHECK(wideAsIs->text == "no colour pass: the source is written as it is, with its colour tags");
+
+    // into AVI: refused in Prepare - no passes' folder, no result
+    ProcessOptions avi = o;
+    avi.output = dir / "out.avi";
+    avi.passesRoot = dir / "avi_passes";
+    try {
+        RunProcess(avi);
+        FAIL("not refused");
+    } catch (const ColourUnsupported& e) {
+        CHECK(e.kind == ColourStop::NoContainerTags);
+    }
+    CHECK_THROWS_AS(PlanProcess(avi), ColourUnsupported);
+    CHECK_FALSE(std::filesystem::exists(avi.passesRoot));
+    CHECK_FALSE(std::filesystem::exists(avi.output));
+    // no result written: nothing to refuse
+    avi.encode = false;
+    CHECK_NOTHROW(PlanProcess(avi));
+    const ProcessResult passes = RunProcess(avi);
+    CHECK(Report(passes, "depth").status == "ran");
+    CHECK(std::filesystem::exists(avi.passesRoot / "depth_raw" / Manifest::kFileName));
+}
+
+// I23 (tc-plan §7.2, ред. №2): the processing notes in the plan (API and `--plan --json`) and in the result - 4000 nits of PQ above the
+// 1000-nit peak, 12 bits in half-float passes; 1000 nits make none. The 8-bit result of SDR from HDR is no HDR in 8 bits, and its tags
+// are its own, not the class's assumption: neither of the passthrough's notes.
+TEST_CASE("12-bit and 4000-nit PQ get their notes, 1000 nits none; an 8-bit result of SDR from HDR gets no HDR note", "[integration][hdr][sdr1][process][cli]") {
+    const auto dir = Dir("notes");
+    ClipHdr bright, nominal;
+    bright.mastering = Mastering(4000);
+    bright.light = Cll{4000, 400};
+    nominal.mastering = Mastering(1000);
+    nominal.light = Cll{1000, 400};
+    const auto pq4000 = WriteFlatClip(dir / "pq4000.mkv", PqFfv1Spec(bright), FlatPicture{kGrey573, {}});
+    const auto pq1000 = WriteFlatClip(dir / "pq1000.mkv", PqFfv1Spec(nominal), FlatPicture{kGrey573, {}});
+    ClipSpec twelve = PqFfv1Spec();
+    twelve.pixFmt = "yuv444p12le";
+    const auto pq12 = WriteFlatClip(dir / "pq12.mkv", twelve, FlatPicture{{2292, 2048, 2048}, {}});  // 573 << 2: the 10-bit grey's level
+    auto planOf = [&](const std::filesystem::path& clip, const char* root) { return PlanProcess(OnlyStages(clip, dir / root, {"upscale"})).warnings; };
+
+    const std::vector<PlanNote> p4000 = planOf(pq4000, "p4000");
+    CHECK(HasKey(p4000, "convert.to_sdr"));
+    REQUIRE(HasKey(p4000, "convert.above_1000"));
+    CHECK(NoteOf(p4000, "convert.above_1000")->level == "warning");
+    CHECK_FALSE(HasKey(p4000, "convert.twelve_bit"));
+    const std::vector<PlanNote> p1000 = planOf(pq1000, "p1000");
+    CHECK(HasKey(p1000, "convert.to_sdr"));
+    CHECK_FALSE(HasKey(p1000, "convert.above_1000"));
+    const std::vector<PlanNote> p12 = planOf(pq12, "p12");
+    REQUIRE(HasKey(p12, "convert.twelve_bit"));
+    CHECK(NoteOf(p12, "convert.twelve_bit")->text == "the source has 12 bits: passes (EXR half) keep about 11 bits");
+    CHECK_FALSE(HasKey(p12, "convert.above_1000"));
+    {  // the CLI's plan and its JSON
+        const auto json = dir / "plan.json";
+        const CliRun cli = RunAll({"process", "-i", pq4000.string(), "-o", (dir / "cli.mkv").string(), "--passes", (dir / "cli_passes").string(), "--stages", "upscale",
+                                   "--param", "upscale.backend=bicubic", "--codec", "ffv1", "--plan", "--json", json.string()},
+                                  dir / "plan.log");
+        INFO(cli.out);
+        CHECK(cli.code == 0);
+        CHECK_THAT(cli.out, ContainsSubstring("warning: convert: the source is brighter than 1000 nits (mastered up to 4000 nits, MaxCLL 4000)"));
+        CHECK_THAT(cli.out, ContainsSubstring("note: convert: the result is SDR BT.709 from HDR PQ"));
+        bool above = false;
+        const nlohmann::json j = ReadJson(json);
+        for (const auto& w : j.at("warnings")) above = above || (w["key"] == "convert.above_1000" && w["scope"] == "convert" && w["level"] == "warning");
+        CHECK(above);
+    }
+    // the result says the same (and the grey stays at the 1000-nit peak's 856: I4)
+    ProcessOptions run = OnlyStages(pq4000, dir / "run_passes", {"upscale"});
+    run.settingsNote = false;
+    CHECK(Has(RunProcess(run).warnings, "the source is brighter than 1000 nits"));
+
+    // h264_nvenc (8 bits) of a PQ source whose matrix is unsaid: its passthrough would note both, the SDR result neither
+    const auto untagged = WriteFlatClip(dir / "untagged.mkv", PqFfv1Spec({}, Tags(2, 9, 16)), FlatPicture{kGrey573, {}});
+    ProcessOptions nv = OnlyStages(untagged, dir / "nv_passes", {"upscale"});
+    nv.codec = "h264_nvenc";
+    nv.output = dir / "nv.mp4";
+    const std::vector<PlanNote> processed = PlanProcess(nv).warnings;
+    CHECK(HasKey(processed, "convert.to_sdr"));
+    CHECK_FALSE(HasKey(processed, "encode.hdr_8bit"));
+    CHECK_FALSE(HasKey(processed, "encode.tags_filled"));
+    for (auto& st : nv.stages) st.enabled = false;
+    const std::vector<PlanNote> passedThrough = PlanProcess(nv).warnings;
+    CHECK(HasKey(passedThrough, "encode.hdr_8bit"));
+    CHECK(HasKey(passedThrough, "encode.tags_filled"));
+}
+
+// I25 (tc-plan §7.2, question 4 (a), ред. №6): the guides and the scene list of a stage off, read as they are, made before the source's
+// colour was read - a guide labelled by `process` before TC-2 is refused (its stage remakes it), one without a label is noted (each once,
+// however many stages read it), a scene list of another reading is noted; a PQ source shown turned the same. An SDR project's old guide
+// is nothing.
+TEST_CASE("Inputs of a stage off made before TC: an error if labelled, a note if not, a note for the scene list, nothing for SDR",
+          "[integration][hdr][sdr1][process]") {
+    const auto dir = Dir("inputs_off");
+    // depth_dlss of `w` x `h`, 8 frames, labelled `label` ("": none)
+    auto guide = [](const std::filesystem::path& root, uint32_t w, uint32_t h, const std::string& label) {
+        std::filesystem::remove_all(root / "depth_dlss");
+        Manifest m = Manifest::ForPass(PassKind::DepthDlss, w, h, FileFormat::Exr);
+        m.sourceFormat = label;
+        PassWriter wr(root / "depth_dlss", m);
+        for (int64_t f = 0; f < 8; ++f) wr.WriteFrame(f, MakePassImage(PassKind::DepthDlss, w, h));
+        wr.Finish();
+    };
+    // the scene list of `clip` found under `label`
+    auto sceneList = [](const std::filesystem::path& clip, const std::filesystem::path& root, const std::string& label) {
+        VideoDecoder dec(clip);
+        ScenesStageOptions s;
+        s.outputDir = root;
+        s.sourceFile = clip.filename().string();
+        s.sourceHash = "sha256:" + Sha256File(clip);
+        s.sourceFormat = label;
+        AnalyseScenes(dec, s);
+    };
+    const std::string labelled = "Пасс depth_dlss (стадия «Глубина») сделан до учёта цвета HDR-источника: включите эту стадию или удалите пасс";
+    struct Case {
+        const char* name;
+        DisplayOrientation turn;
+        uint32_t w, h;      // the frame as shown
+        const char* layout;  // the label's layout and turn
+    };
+    for (const Case& c : {Case{"unturned", {}, 64, 48, "yuv420p10"}, Case{"turned", {90, false}, 48, 64, "yuv420p10+r90"}}) {
+        INFO(c.name);
+        const auto clip = PqCutsClip(dir / (std::string(c.name) + ".mkv"), c.turn);
+        const auto root = dir / (std::string(c.name) + "_passes");
+        ProcessOptions o = OnlyStages(clip, root, {"nr"});  // NR reads the guides and the scene list; depth, flow and scenes off
+        ApplyParamSpec(o.stages, "nr.backend=stub");
+        std::filesystem::create_directories(root);
+        // labelled by `process` before TC-2 (the layout and the turn, no colour token): refused, before anything runs
+        guide(root, c.w, c.h, c.layout);
+        const ProcessPlan refused = PlanProcess(o);
+        CHECK(Decision(refused, "nr").error == labelled);
+        CHECK_FALSE(HasKey(refused.warnings, "convert.guide_unlabelled"));
+        CHECK_THROWS_WITH(RunProcess(o), ContainsSubstring(labelled));
+        CHECK_FALSE(std::filesystem::exists(root / "color_nr"));
+        // the guide token of this reading: taken
+        guide(root, c.w, c.h, std::string(c.layout) + "+g.pq.sdr1");
+        const ProcessPlan taken = PlanProcess(o);
+        CHECK(Decision(taken, "nr").error.empty());
+        CHECK_FALSE(HasKey(taken.warnings, "convert.guide_unlabelled"));
+        // no label: noted once, though DLSS reads it too
+        guide(root, c.w, c.h, "");
+        ProcessOptions two = o;
+        ApplyParamSpec(two.stages, "upscale.backend=dlss");
+        const ProcessPlan unlabelled = PlanProcess(two);
+        CHECK(Decision(unlabelled, "nr").error.empty());
+        CHECK(Decision(unlabelled, "upscale").inputs.count("depth_dlss") == 1);
+        const auto count = std::count_if(unlabelled.warnings.begin(), unlabelled.warnings.end(), [](const PlanNote& n) { return n.key == "convert.guide_unlabelled"; });
+        CHECK(count == 1);
+        REQUIRE(HasKey(unlabelled.warnings, "convert.guide_unlabelled"));
+        CHECK_THAT(NoteOf(unlabelled.warnings, "convert.guide_unlabelled")->text, ContainsSubstring("depth_dlss carries no label of the source's colour"));
+        const ProcessResult run = RunProcess(o);  // the run says it too, and goes on
+        CHECK(Report(run, "nr").status == "ran");
+        CHECK(Has(run.warnings, "depth_dlss carries no label of the source's colour"));
+        // the scene list found on another reading: a note, no error; under the guide token: nothing
+        sceneList(clip, root, c.layout);
+        const ProcessPlan before = PlanProcess(o);
+        REQUIRE(Decision(before, "nr").inputs.count(kScenesPass) == 1);
+        CHECK(Decision(before, "nr").error.empty());
+        REQUIRE(HasKey(before.warnings, "convert.scenes_before"));
+        CHECK_THAT(NoteOf(before.warnings, "convert.scenes_before")->text, ContainsSubstring("the source read as " + std::string(c.layout)));
+        std::filesystem::remove_all(root / kScenesPass);
+        sceneList(clip, root, std::string(c.layout) + "+g.pq.sdr1");
+        CHECK_FALSE(HasKey(PlanProcess(o).warnings, "convert.scenes_before"));
+    }
+    // an SDR project: its old guide, with or without its label - neither an error nor a note
+    const auto sdr = WriteClip(dir / "sdr.mkv", Small("ffv1", "yuv420p10le", 8));
+    const auto root = dir / "sdr_passes";
+    ProcessOptions o = OnlyStages(sdr, root, {"nr"});
+    ApplyParamSpec(o.stages, "nr.backend=stub");
+    std::filesystem::create_directories(root);
+    for (const char* label : {"", "yuv420p10", "yuv420p"}) {
+        INFO("label '" << label << "'");
+        guide(root, 64, 48, label);
+        const ProcessPlan p = PlanProcess(o);
+        CHECK(Decision(p, "nr").inputs.count("depth_dlss") == 1);
+        CHECK(Decision(p, "nr").error.empty());
+        CHECK_FALSE(HasConvert(p.warnings));
+    }
+}
+
+// I31 (tc-plan §7.2, D12, D21): into AVI (no colour tags) - wide gamut codes are refused before any stage (players would show them as
+// BT.709); SDR from HDR is written as any SDR video, with the note that players take the matrix there by the frame height. Into MKV, or by
+// NVENC (its own tags in the stream), no such note.
+TEST_CASE("Into AVI: wide gamut refused before any stage, SDR from HDR written with a note", "[integration][hdr][sdr1][process][result]") {
+    const auto dir = Dir("avi");
+    ClipSpec wideSpec = Small();
+    wideSpec.color = Tags(9, 9, 1);
+    const auto wide = WriteFlatClip(dir / "wide.mkv", wideSpec, FlatPicture{{600, 400, 700}, {}});
+    ProcessOptions w = OnlyStages(wide, dir / "wide_passes", {"upscale"});
+    w.output = dir / "wide.avi";
+    try {
+        RunProcess(w);
+        FAIL("wide gamut into AVI not refused");
+    } catch (const ColourUnsupported& e) {
+        CHECK(e.kind == ColourStop::NoContainerTags);
+        CHECK_THAT(std::string(e.what()), ContainsSubstring("wide gamut SDR needs its colour tags, and avi has no place for them"));
+    }
+    CHECK_THROWS_AS(PlanProcess(w), ColourUnsupported);
+    CHECK_FALSE(std::filesystem::exists(w.passesRoot));
+    CHECK_FALSE(std::filesystem::exists(w.output));
+
+    const auto pq = WriteFlatClip(dir / "pq.mkv", PqFfv1Spec(), FlatPicture{kGrey573, {}});
+    ProcessOptions p = OnlyStages(pq, dir / "pq_passes", {"upscale"});
+    p.output = dir / "pq.avi";
+    p.settingsNote = false;
+    const ProcessPlan aviPlan = PlanProcess(p);
+    const PlanNote* untagged = NoteOf(aviPlan.warnings, "encode.untagged_matrix");
+    REQUIRE(untagged);
+    CHECK(untagged->level == "warning");
+    CHECK(untagged->text ==
+          "avi keeps no colour tags: players take the matrix by the frame height (BT.601 below 720 lines), the result is BT.709 - write .mp4, .mov or .mkv");
+    const ProcessResult r = RunProcess(p);
+    CHECK(std::filesystem::exists(p.output));
+    CHECK(Has(r.warnings, "avi keeps no colour tags"));
+    p.output = dir / "pq_out.mkv";
+    CHECK_FALSE(HasKey(PlanProcess(p).warnings, "encode.untagged_matrix"));
+    p.output = dir / "nv.avi";
+    p.codec = "h264_nvenc";  // writes its tags into the stream
+    CHECK_FALSE(HasKey(PlanProcess(p).warnings, "encode.untagged_matrix"));
+}
+
+// G2 (tc-plan §7.2) [gpu]: h264_nvenc writes the result of processing a PQ source as SDR BT.709 - 1/1/1 in its VUI and in MP4's colr -
+// and the publish checks it back; no HDR record, no note of HDR in 8 bits. Run only with the user's consent and while CI is idle.
+TEST_CASE("h264_nvenc result of PQ processing in MP4 is tagged 1/1/1 and published", "[integration][hdr][sdr1][process][gpu]") {
+    {
+        D3D12Device dev;
+        if (dev.IsWarp() || !dev.IsNvidia() || !VideoEncoder::EncoderAvailable("h264_nvenc")) SKIP("no NVIDIA GPU with h264_nvenc");
+    }
+    const auto dir = Dir("nvenc_sdr1");
+    ClipHdr hdr;
+    hdr.mastering = Mastering(1000);
+    hdr.light = Cll{1000, 400};
+    ClipSpec spec = PqFfv1Spec(hdr);
+    spec.width = 320;  // NVENC's smallest is above 64x48
+    spec.height = 192;
+    const auto clip = WriteFlatClip(dir / "pq.mkv", spec, FlatPicture{kGrey573, {}});
+    ProcessOptions o = OnlyStages(clip, dir / "passes", {"upscale"});
+    o.codec = "h264_nvenc";
+    o.output = dir / "pq.mp4";
+    const ProcessResult r = RunProcess(o);
+    CHECK(std::filesystem::exists(o.output));
+    CHECK_FALSE(Has(r.warnings, "HDR in 8 bits"));
+    const StreamSummary s = Summarize(o.output);
+    CHECK(s.colorSpace == 1);
+    CHECK(s.colorPrimaries == 1);
+    CHECK(s.colorTrc == 1);
+    CHECK(s.container == Tags(1, 1, 1, 1));  // colr
+    CHECK(FrameColors(o.output)[0] == Tags(1, 1, 1, 1));  // the VUI
+    CHECK_FALSE(s.hdr.mdcv);
+    CHECK_FALSE(s.hdr.cll);
 }
 
 #ifdef DLSSVID_WITH_CUDA

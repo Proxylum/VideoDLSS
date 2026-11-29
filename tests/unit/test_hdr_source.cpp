@@ -1,6 +1,7 @@
 // TASK-0078 (HDR TB-1): what a source's colour is - the truth table, Dolby Vision, the layers, the first look's condition, the notes and
 // the lines `dlssvid info` prints. Pure functions: no file, no decoder.
 #include <catch2/catch_test_macros.hpp>
+#include <nlohmann/json.hpp>
 
 #include <optional>
 #include <string>
@@ -8,6 +9,7 @@
 
 #include "convert/ColorPlan.h"
 #include "io/SourceColor.h"
+#include "pipeline/ResultColour.h"
 #include "stages/flow/FlowStage.h"
 
 using namespace dlssvid;
@@ -1073,4 +1075,100 @@ TEST_CASE("Flow of a non-legacy source opens OFA in ABGR8 and takes no GPU frame
     const FlowStageOptions sdrFlow = applied(sdr);
     CHECK(sdrFlow.color == ColorInfoFromStream(info));
     CHECK(sdrFlow.estimator.extra == userKeys);
+}
+
+// U22 (tc-plan §7.2, TASK-0082): the notes of what processing does to a source off the SDR path (scope "convert"). Highlights above
+// 1000 nits only of PQ (its EETF takes a peak of 1000 nits; HLG's OOTF peaks at 1000 - nothing is clipped, D25): above, not at, 1000 by
+// MaxCLL or by the mastering display. 12 bits in half-float passes, the full range kept, NR's input curve not applied to SDR from HDR. An
+// SDR source and a stopped one get none; wide gamut gets no SDR words.
+TEST_CASE("Processing notes: above 1000 nits for PQ only, 12 bits, full range, SDR from HDR", "[hdr]") {
+    VideoStreamInfo info;
+    info.width = 1920;
+    info.height = info.codedHeight = 1080;
+    // the source of tags `t` and records, at `bits` bits; the notes' keys with NR's parameters `nr` (null: NR off)
+    struct Source {
+        RawTags tags;
+        std::optional<Mdcv> mdcv;
+        std::optional<Cll> cll;
+        int bits = 10;
+    };
+    auto notesOf = [&](const Source& s, const nlohmann::json* nr = nullptr) {
+        ColourLayers in;
+        in.stream = in.container = s.tags;
+        in.containerRecords.mdcv = s.mdcv;
+        in.containerRecords.cll = s.cll;
+        info.color = SourceColorOf(in, "420", "hevc");
+        info.color.bitDepth = s.bits;
+        return ProcessingNotes(ResolveColor(info), info.color, nr);
+    };
+    auto keys = [&](const Source& s, const nlohmann::json* nr = nullptr) {
+        std::vector<std::string> k;
+        for (const PlanNote& n : notesOf(s, nr)) {
+            CHECK(n.scope == "convert");
+            CHECK_FALSE(n.text.empty());
+            k.push_back(n.key);
+        }
+        return k;
+    };
+    using Keys = std::vector<std::string>;
+    // the mastering display of a 1000- and a 4000-nit grade (BT.2020, D65)
+    auto mastering = [](int maxNits) {
+        Mdcv m;
+        const int xy[3][2] = {{35400, 14600}, {8500, 39850}, {6550, 2300}};
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 2; ++j) m.primaries[i][j] = {xy[i][j], 50000};
+        m.white[0] = {15635, 50000};
+        m.white[1] = {16450, 50000};
+        m.minLum = {1, 10000};
+        m.maxLum = {maxNits * 10000, 10000};
+        m.hasPrimaries = m.hasLuminance = true;
+        return m;
+    };
+    const RawTags pq = Tags(9, 9, 16), hlg = Tags(9, 9, 18);
+
+    // SDR from HDR: the result's words, exactly
+    const std::vector<PlanNote> plain = notesOf({pq});
+    REQUIRE(plain.size() == 1);
+    CHECK(plain[0] == PlanNote{"convert.to_sdr", "note", "convert",
+                               "the result is SDR BT.709 from HDR PQ (BT.2390 EETF, peak 1000 nits, white 203 nits), tagged bt709 with the source's range; "
+                               "passthrough (no stages) keeps the HDR"});
+    CHECK(keys({hlg}) == Keys{"convert.to_sdr"});
+    CHECK(notesOf({hlg})[0].text.find("from HDR HLG (") != std::string::npos);
+
+    // above 1000 nits: MaxCLL or the mastering display above 1000, never at it; PQ only
+    CHECK(keys({pq, std::nullopt, Cll{1000, 400}}) == Keys{"convert.to_sdr"});
+    CHECK(keys({pq, std::nullopt, Cll{1001, 400}}) == Keys{"convert.to_sdr", "convert.above_1000"});
+    CHECK(keys({pq, std::nullopt, Cll{4000, 400}}) == Keys{"convert.to_sdr", "convert.above_1000"});
+    CHECK(keys({pq, mastering(1000)}) == Keys{"convert.to_sdr"});
+    CHECK(keys({pq, mastering(4000)}) == Keys{"convert.to_sdr", "convert.above_1000"});
+    CHECK(keys({pq, mastering(1000), Cll{1000, 400}}) == Keys{"convert.to_sdr"});
+    const std::vector<PlanNote> bright = notesOf({pq, mastering(4000), Cll{4000, 400}});
+    REQUIRE(bright.size() == 2);
+    CHECK(bright[1].level == "warning");  // a loss: the highlights go to white
+    CHECK(bright[1].text ==
+          "the source is brighter than 1000 nits (mastered up to 4000 nits, MaxCLL 4000): the SDR reading takes a peak of 1000 nits - brighter highlights "
+          "are clipped to white");
+    CHECK(keys({hlg, mastering(4000), Cll{4000, 400}}) == Keys{"convert.to_sdr"});  // HLG: its OOTF peaks at 1000 nits
+
+    // 12 bits and more; the full range
+    CHECK(keys({pq, std::nullopt, std::nullopt, 12}) == Keys{"convert.to_sdr", "convert.twelve_bit"});
+    CHECK(notesOf({pq, std::nullopt, std::nullopt, 12})[1].text == "the source has 12 bits: passes (EXR half) keep about 11 bits");
+    CHECK(keys({pq, std::nullopt, std::nullopt, 16}) == Keys{"convert.to_sdr", "convert.twelve_bit"});
+    CHECK(keys({pq, std::nullopt, std::nullopt, 0}) == Keys{"convert.to_sdr"});  // the depth not known: no note
+    CHECK(keys({Tags(9, 9, 16, 2)}) == Keys{"convert.to_sdr", "convert.full_range"});
+
+    // NR's input curve: not applied to SDR from HDR - said when another one than srgb was asked
+    const nlohmann::json nrPq = {{"input_transfer", "pq"}}, nrSrgb = {{"input_transfer", "srgb"}}, nrDefault = nlohmann::json::object();
+    CHECK(keys({pq}, &nrPq) == Keys{"convert.to_sdr", "convert.nr_curve_not_applied"});
+    CHECK(notesOf({pq}, &nrPq)[1].text == "nr: the input transfer pq is not applied - its frames are SDR BT.709 from HDR already");
+    CHECK(keys({pq}, &nrSrgb) == Keys{"convert.to_sdr"});
+    CHECK(keys({pq}, &nrDefault) == Keys{"convert.to_sdr"});
+
+    // wide gamut and log: their codes, no SDR words, no NR note; 12 bits and the full range all the same
+    CHECK(keys({Tags(9, 9, 1, 2), std::nullopt, std::nullopt, 12}, &nrPq) == Keys{"convert.twelve_bit", "convert.full_range"});
+    CHECK(keys({Tags(9, 9, 9)}, &nrPq).empty());
+    // an SDR source (the legacy path) and a stopped one (P3 PQ, ICtCp): nothing
+    CHECK(keys({Tags(1, 1, 1, 2), std::nullopt, std::nullopt, 12}, &nrPq).empty());
+    CHECK(keys({Tags(9, 12, 16), mastering(4000), Cll{4000, 400}, 12}, &nrPq).empty());
+    CHECK(keys({Tags(14, 9, 16, 2)}).empty());
 }

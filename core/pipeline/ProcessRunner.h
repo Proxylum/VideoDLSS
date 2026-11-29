@@ -10,6 +10,7 @@
 
 #include "convert/ColorPlan.h"
 #include "io/OutputFormat.h"
+#include "io/ResultFile.h"
 #include "io/VideoDecoder.h"
 #include "io/VideoEncoder.h"
 
@@ -148,6 +149,9 @@ struct StageDecision {
     std::vector<std::string> warnings;
     std::string info;
     std::string error;
+    // TASK-0082 (TC-2): notes of the inputs of a stage off read by this one, off the SDR path - a guide without a label, a scene list
+    // found on another colour (convert.guide_unlabelled, convert.scenes_before); PlanProcess merges them into ProcessPlan::warnings
+    std::vector<PlanNote> notes;
     SceneCutsPlan sceneCuts;     // scenes only: the list after this decision (PR-13)
     bool pending = false;        // a stage that reruns only because the scene list is not known yet (a plan only, PR-13)
     // when a pending stage is reused after all: "no_cut" (made without a list: if none is found), "same_list" (made with one: if the
@@ -174,7 +178,9 @@ struct ProcessPlan {
     std::optional<SceneListOnDisk> scenesOnDisk;  // a readable list of this source under the root (PR-13)
     // TASK-0079: what the source and (passing it through) the output lose or assume - the source's notes of plan level (Dolby Vision
     // dropped, HDR10+ not carried, BT.2020 assumed ...), and with no colour stage the encoding's (8 bits of HDR, a range or a record the
-    // container cannot keep, the tags filled). Notes, not errors: the run goes on
+    // container cannot keep, the tags filled). Notes, not errors: the run goes on. TASK-0082 (TC-2), off the SDR path: the stages' notes
+    // of their inputs (StageDecision::notes, each once), with a colour pass encoded what processing does and the result's encoding keeps
+    // (scope "convert": SDR from HDR ...; "encode": the result's tags), without one that the source is written as it is (encode.as_is)
     std::vector<PlanNote> warnings;
     nlohmann::json ToJson() const;
 };
@@ -202,7 +208,10 @@ bool PassComplete(const std::filesystem::path& dir, int64_t neededFrames, const 
 // Encodes a colour pass (RGB frames, sRGB) into a video at the pass fps, copying the source's audio; pass frames
 // are paced against the source frames (mult = round(pass fps / source fps)) so audio stays interleaved. The result's
 // bit depth and chroma come from ResolveOutputFormat (the request against the codec and the source's decoded layout);
-// the stream is tagged with the matrix and range the conversion used and the source's primaries and transfer.
+// the stream is tagged with the matrix and range the conversion used and the source's primaries and transfer. TASK-0082 (TC-2): off the
+// SDR path the result's colour (PlanResultColour: SDR BT.709 from HDR tagged 1/1/1, wide gamut / log under their tags), checked back
+// when published; a pass of another colour than the source's reading gives (export's codes, a pass made before HDR was read, another
+// colour token) is refused before any file, a result frame of another colour class stops the encode (ColourClassChanged).
 struct EncodeSettings {
     std::string codec = "h264_nvenc";
     std::map<std::string, std::string> codecOptions;
@@ -219,6 +228,7 @@ struct EncodeReport {
     std::string pixelFormat;  // the encoder's input format
     std::map<std::string, std::string> codecOptions;  // what the encoder was given: the bitrate chosen for the frame written (TASK-0073)
     std::optional<ColorClassChange> classChange;      // TASK-0079: the source's frames turned another colour class on the way
+    std::optional<ResultColor> expectColor;           // TASK-0082: the colour to check back off the SDR path (nullopt: as before)
 };
 EncodeReport EncodePassToVideo(const std::filesystem::path& passDir, const std::filesystem::path& source, const std::filesystem::path& output,
                                const EncodeSettings& encode, int64_t maxSourceFrames = -1, const std::function<void(int64_t done, int64_t total)>& progress = {},
