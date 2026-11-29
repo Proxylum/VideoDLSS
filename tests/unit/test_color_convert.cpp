@@ -652,6 +652,139 @@ TEST_CASE("Result passthrough and pass colour of each domain", "[convert][color]
     CHECK_FALSE(sdr.FromHdr());
 }
 
+// U23 (TC-2, TASK-0082; tc-plan §4.5, §7.2): what export reads and writes, over the whole grid - class x --dynamic-range x the comfyui
+// preset. By default the codes as they are (PQ / HLG under their primaries, wide gamut and log under their tags), an SDR source as
+// before; SDR from HDR for sdr and comfyui; each refusal in its own words, and hdr with comfyui an error of the arguments whatever the
+// source. The literals are the CLI's (`export: <input>: ...`, I19 / I21 read them through it).
+TEST_CASE("Export colour by class, mode and preset", "[convert][color][hdr]") {
+    const std::string where = "export: a.mkv";
+    struct Source {
+        const char* name;
+        ColourLayers layers;
+        const char* chroma;
+        const char* codec;
+    };
+    auto layers = [](RawTags t) {
+        ColourLayers in;
+        in.stream = in.container = t;
+        return in;
+    };
+    ColourLayers mixed = layers(RawTags{9, 9, 16, 1, 0});  // SDR frame headers under a PQ colr (ProRes)
+    FirstLookColor frame;
+    frame.how = FirstLook::Decode;
+    frame.tags = RawTags{1, 1, 1, 1, 0};
+    mixed.first = frame;
+    const std::vector<Source> sources = {
+        {"sdr", layers(RawTags{1, 1, 1, 1, 0}), "420", "hevc"},     {"pq", layers(RawTags{9, 9, 16, 1, 0}), "420", "hevc"},
+        {"hlg", layers(RawTags{9, 9, 18, 1, 0}), "420", "hevc"},    {"wide", layers(RawTags{9, 9, 1, 1, 0}), "420", "hevc"},
+        {"log", layers(RawTags{9, 9, 9, 1, 0}), "420", "hevc"},     {"p3", layers(RawTags{9, 12, 16, 1, 0}), "420", "hevc"},
+        {"ycgco", layers(RawTags{8, 9, 16, 1, 0}), "420", "hevc"},  {"mixed", mixed, "422", "prores"},
+        {"ictcp", layers(RawTags{14, 9, 16, 1, 0}), "420", "hevc"},
+    };
+    // the outcome of a cell: what is read and written, or the refusal (its text, and its kind when it is a stop)
+    struct Outcome {
+        std::optional<ExportColour> ec;
+        std::string text;
+        std::optional<ColourStop> kind;
+    };
+    auto cell = [&](const ColorPlan& plan, DynamicRange mode, bool comfy) {
+        Outcome o;
+        try {
+            o.ec = ResolveExportColour(plan, mode, comfy, where);
+        } catch (const ColourUnsupported& e) {
+            o.text = e.what();
+            o.kind = e.kind;
+        } catch (const Error& e) {
+            o.text = e.what();
+        }
+        return o;
+    };
+    auto same = [](const ExportColour& a, const ExportColour& b) { return a.decode == b.decode && a.pass == b.pass && a.converted == b.converted; };
+    const ColorInfo codes2020{ColorMatrix::Bt2020, ColorRange::Limited};
+    const std::string argError = where + ": --dynamic-range hdr does not go with the comfyui preset: it takes SDR";
+    std::vector<std::string> refusals;  // every refusal text met, once per distinct text
+    int cells = 0;
+    for (const Source& s : sources) {
+        VideoStreamInfo i;
+        i.width = 1920;
+        i.height = i.codedHeight = 1080;
+        i.colorSpace = s.layers.stream.matrix;
+        i.colorPrimaries = s.layers.stream.primaries;
+        i.colorTrc = s.layers.stream.trc;
+        i.colorRange = s.layers.stream.range;
+        i.color = SourceColorOf(s.layers, s.chroma, s.codec);
+        const ColorPlan plan = ResolveColor(i);
+        const std::string name = s.name;
+        for (const DynamicRange mode : {DynamicRange::Auto, DynamicRange::Hdr, DynamicRange::Sdr})
+            for (const bool comfy : {false, true}) {
+                INFO(name << " " << ToString(mode) << (comfy ? " comfyui" : ""));
+                ++cells;
+                const Outcome o = cell(plan, mode, comfy);
+                if (!o.text.empty() && std::find(refusals.begin(), refusals.end(), o.text) == refusals.end()) refusals.push_back(o.text);
+                if (mode == DynamicRange::Hdr && comfy) {  // first, whatever the source
+                    CHECK(o.text == argError);
+                    CHECK_FALSE(o.kind);
+                    continue;
+                }
+                const bool sdr = mode == DynamicRange::Sdr || comfy;
+                if (name == "sdr") {
+                    REQUIRE(plan.legacy);
+                    if (mode == DynamicRange::Hdr) {
+                        CHECK(o.text == where + ": the source is SDR: it has no HDR codes - export it without --dynamic-range hdr");
+                        CHECK_FALSE(o.kind);
+                    } else {  // as before: ColorInfoFromStream, srgb without primaries
+                        REQUIRE(o.ec);
+                        CHECK(same(*o.ec, ExportColour{ColorInfoFromStream(i), PassColour{"srgb", ""}, false}));
+                    }
+                } else if (name == "pq" || name == "hlg") {
+                    REQUIRE(o.ec);
+                    if (!sdr) CHECK(same(*o.ec, ExportColour{codes2020, PassColour{name, "bt2020"}, false}));
+                    else {
+                        CHECK(same(*o.ec, ExportColour{plan.Colour(), PassColour{"srgb", "bt709"}, true}));
+                        CHECK(o.ec->decode.convert == Convert::HdrToSdr1);
+                    }
+                } else if (name == "p3") {  // its codes under their primaries; no SDR reading of that gamut yet
+                    REQUIRE(plan.process == ColourStop::OtherGamut);
+                    if (!sdr) {
+                        REQUIRE(o.ec);
+                        CHECK(same(*o.ec, ExportColour{codes2020, PassColour{"pq", "smpte432"}, false}));
+                    } else {
+                        CHECK(o.kind == ColourStop::OtherGamut);
+                        CHECK(o.text == where + (comfy ? ": the comfyui preset takes SDR, and HDR PQ under primaries smpte432 has no SDR reading yet - export "
+                                                         "its codes without the preset"
+                                                       : ": the SDR reading of HDR PQ under primaries smpte432 comes with HDR results (a later version) - "
+                                                         "export its codes without --dynamic-range sdr"));
+                    }
+                } else if (name == "wide" || name == "log") {  // the codes under their tags: neither SDR nor HDR
+                    const std::string what = name == "wide" ? "wide gamut SDR" : "log curve";
+                    if (comfy)
+                        CHECK(o.text == where + ": the comfyui preset takes SDR BT.709, and " + what +
+                                            " is not converted - export its codes as they are without the preset");
+                    else if (mode == DynamicRange::Sdr)
+                        CHECK(o.text == where + ": SDR is not available for " + what +
+                                            ": wide gamut and log curves are not converted - export its codes as they are without --dynamic-range sdr");
+                    else if (mode == DynamicRange::Hdr)
+                        CHECK(o.text == where + ": the source is not HDR (" + what +
+                                            "): its codes are written as they are anyway - export it without --dynamic-range hdr");
+                    else {
+                        REQUIRE(o.ec);
+                        CHECK(same(*o.ec, ExportColour{codes2020, PassColour{name == "wide" ? "srgb" : "log", "bt2020"}, false}));
+                    }
+                    if (!o.ec) CHECK_FALSE(o.kind);
+                } else {  // a matrix the reading has no Y'CbCr for, layers that disagree: neither the codes nor SDR, in the plan's words
+                    const ColourStop want = name == "mixed" ? ColourStop::LayersDiffer : ColourStop::Matrix;
+                    REQUIRE(plan.codes == want);
+                    CHECK(o.kind == want);
+                    CHECK_FALSE(plan.why.empty());
+                    CHECK(o.text == where + ": " + plan.why);
+                }
+            }
+    }
+    CHECK(cells == 54);
+    // the refusals: the arguments' one, SDR's hdr, P3's two, three of wide and three of log, and the three stops - 13 texts, none shared
+    CHECK(refusals.size() == 13);
+}
+
 // The guides (depth, flow), FG, export, compare and the thumbnails convert with YuvToRgb; in bands of rows it must give the very same
 // values as the single-threaded walk it was, whatever the count - more threads than rows too.
 TEST_CASE("YuvToRgb in bands of rows is the same bit for bit whatever the thread count", "[convert][color][hdr][regression]") {

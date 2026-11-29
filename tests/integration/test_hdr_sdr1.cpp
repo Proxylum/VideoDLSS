@@ -5,7 +5,8 @@
 // token the fg child checks. Then the guides (depth, flow, scenes): the SDR picture they read, the labels of the standalone commands and
 // of `dlssvid scenes` that `process` reuses, the stop at a frame of another class. Then `process` itself: the result's colour and its
 // check back, the labels it reuses and retires passes by, the encode's refusals, the notes of what processing does, the inputs of a
-// stage off, the containers without colour tags.
+// stage off, the containers without colour tags. Last `export` and `compare`: an HDR source's codes as they are, SDR from HDR when asked,
+// a pass folder as it holds, the domain each side of a comparison is read in.
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
@@ -1365,6 +1366,221 @@ TEST_CASE("Into AVI: wide gamut refused before any stage, SDR from HDR written w
     p.output = dir / "nv.avi";
     p.codec = "h264_nvenc";  // writes its tags into the stream
     CHECK_FALSE(HasKey(PlanProcess(p).warnings, "encode.untagged_matrix"));
+}
+
+// ---- export and compare: an HDR source's codes as they are, SDR from HDR when asked, the domain compare measures in ----
+
+// I21 (tc-plan §4.5, §7.2): export of a PQ clip writes its codes as they are by default and with --dynamic-range hdr (pq / bt2020: the
+// frames of the codes' decode bit for bit), SDR BT.709 from HDR with --dynamic-range sdr and the comfyui preset (srgb / bt709: the frames of
+// Colour()); a wide-gamut source has no SDR; --matrix bt2020 is taken; the export of a source turning SDR stops at its first SDR frame.
+// A pass folder is exported as it holds: its pq codes are not turned into SDR (D13), an SDR one has no HDR codes, a wide one no SDR. The
+// SDR source's manifest is TC-1's guard I28 (test_sdr_guards.cpp).
+TEST_CASE("export of PQ: codes by default, SDR for comfyui and --dynamic-range sdr, --matrix bt2020", "[integration][hdr][sdr1][cli][export]") {
+    const auto dir = Dir("export");
+    const auto pq = PqFfv1(dir, "pq.mkv");
+    const std::string p = pq.string();
+    auto exported = [&](const std::string& name, const std::string& input, std::vector<std::string> extra) {
+        std::vector<std::string> args{"export", "-i", input, "-o", (dir / name).string()};
+        args.insert(args.end(), extra.begin(), extra.end());
+        const CliRun r = RunAll(args, dir / (name + ".log"));
+        INFO(r.out);
+        REQUIRE(r.code == 0);
+        return ReadJson(dir / name / Manifest::kFileName);
+    };
+    auto refused = [&](const std::string& name, std::vector<std::string> args, const std::string& text) {
+        args.insert(args.end(), {"-o", (dir / name).string()});
+        const CliRun r = RunAll(args, dir / (name + ".log"));
+        INFO(r.out);
+        CHECK(r.code != 0);
+        CHECK_THAT(r.out, ContainsSubstring(text));
+        CHECK_FALSE(std::filesystem::exists(dir / name / Manifest::kFileName));
+    };
+    // the frames of `clip` decoded by the product with `decode`, against the export in `folder`: bit for bit (both F16)
+    auto sameFrames = [&](const std::filesystem::path& clip, const std::filesystem::path& folder, const ColorInfo& decode) {
+        const std::vector<CpuFrame> frames = DecodeAll(clip);
+        const PassReader r = PassReader::Open(folder);
+        REQUIRE(r.Man().frameCount == static_cast<int64_t>(frames.size()));
+        for (size_t i = 0; i < frames.size(); ++i) {
+            INFO("frame " << i);
+            REQUIRE(r.ReadFrame(static_cast<int64_t>(i)).data == YuvToRgb(frames[i], decode, PixelType::F16).data);
+        }
+    };
+    VideoDecoder probe(pq);
+    const ColorPlan plan = ResolveColor(probe.Info());
+    const ColorInfo codes2020{ColorMatrix::Bt2020, ColorRange::Limited};
+    // the codes, by default and with hdr
+    for (const char* mode : {"auto", "hdr"}) {
+        INFO(mode);
+        const std::string name = std::string("codes_") + mode;
+        nlohmann::json j = exported(name, p, {"--dynamic-range", mode});
+        CHECK(j["colorspace"] == "pq");
+        CHECK(j["primaries"] == "bt2020");
+        CHECK(j["pixel_type"] == "f16");
+        CHECK(j["stage_params"].dump() == std::string(R"({"dynamic_range":")") + mode + R"(","matrix":"bt2020","range":"limited"})");
+        CHECK_FALSE(j["source"].contains("format"));  // export labels nothing
+        sameFrames(pq, dir / name, codes2020);
+    }
+    CHECK(exported("codes", p, {})["stage_params"]["dynamic_range"] == "auto");  // the default
+    // SDR BT.709 from HDR
+    nlohmann::json sdr = exported("sdr", p, {"--dynamic-range", "sdr"});
+    CHECK(sdr["colorspace"] == "srgb");
+    CHECK(sdr["primaries"] == "bt709");
+    CHECK(sdr["stage_params"].dump() == R"({"dynamic_range":"sdr","matrix":"bt2020","range":"limited"})");
+    REQUIRE(plan.Colour().convert == Convert::HdrToSdr1);
+    sameFrames(pq, dir / "sdr", plan.Colour());
+    CHECK(PassReader::Open(dir / "sdr").ReadFrame(0).data != PassReader::Open(dir / "codes").ReadFrame(0).data);  // converted, not the codes
+    nlohmann::json comfy = exported("comfy", p, {"--preset", "comfyui"});
+    CHECK(comfy["colorspace"] == "srgb");
+    CHECK(comfy["primaries"] == "bt709");
+    CHECK(comfy["format"] == "png16");
+    CHECK(comfy["stage_params"]["dynamic_range"] == "sdr");
+    {
+        const PassImage png = PassReader::Open(dir / "comfy").ReadFrame(2), half = PassReader::Open(dir / "sdr").ReadFrame(2);
+        REQUIRE(png.type == PixelType::U16);
+        double maxErr = 0.0;
+        for (uint32_t y = 0; y < 48; ++y)
+            for (uint32_t x = 0; x < 64; ++x)
+                for (size_t c = 0; c < 3; ++c) maxErr = std::max(maxErr, std::fabs(png.Get(x, y, c) / 65535.0 - half.Get(x, y, c)));
+        CHECK(maxErr <= 1.0 / 65535.0);  // the SDR frames, not the codes
+    }
+    // hdr with comfyui is an error of the arguments (before the video is opened); a mode that does not exist
+    refused("hdr_comfy", {"export", "-i", p, "--preset", "comfyui", "--dynamic-range", "hdr"},
+            "export: --dynamic-range hdr does not go with the comfyui preset: it takes SDR");
+    refused("bad_mode", {"export", "-i", p, "--dynamic-range", "hdr10"}, "--dynamic-range must be auto|hdr|sdr");
+    // --matrix bt2020 on an SDR clip (by the height BT.601): taken, its manifest the legacy one with that matrix
+    const auto sdrClip = WriteClip(dir / "sdr.mkv", Small("ffv1", "yuv420p10le", 2));
+    nlohmann::json m2020 = exported("sdr2020", sdrClip.string(), {"--matrix", "bt2020"});
+    CHECK(m2020["colorspace"] == "srgb");
+    CHECK_FALSE(m2020.contains("primaries"));
+    CHECK(m2020["stage_params"].dump() == R"({"matrix":"bt2020","range":"limited"})");
+    sameFrames(sdrClip, dir / "sdr2020", codes2020);
+    refused("bad_matrix", {"export", "-i", sdrClip.string(), "--matrix", "bt2100"}, "--matrix must be bt601|bt709|bt2020|auto");
+    // a wide-gamut source: its codes under its tags, no SDR of them
+    const auto wide = PqFfv1(dir, "wide.mkv", {}, Tags(9, 9, 1));
+    nlohmann::json w = exported("wide", wide.string(), {});
+    CHECK(w["colorspace"] == "srgb");
+    CHECK(w["primaries"] == "bt2020");
+    CHECK(w["stage_params"].dump() == R"({"dynamic_range":"auto","matrix":"bt2020","range":"limited"})");
+    sameFrames(wide, dir / "wide", codes2020);
+    refused("wide_sdr", {"export", "-i", wide.string(), "--dynamic-range", "sdr"},
+            "export: " + wide.string() + ": SDR is not available for wide gamut SDR: wide gamut and log curves are not converted - export its codes as "
+                                         "they are without --dynamic-range sdr");
+    // a pass folder exports as it holds
+    const std::string codes = (dir / "codes").string();
+    const std::string hint = "export: " + codes + ": the pass holds the HDR codes pq / bt2020 as they are, and a pass is not converted - SDR from HDR is "
+                                                  "read from the video: export --input <video> --preset comfyui (or --dynamic-range sdr)";
+    refused("from_codes_comfy", {"export", "--from-dir", codes, "--preset", "comfyui"}, hint);
+    refused("from_codes_sdr", {"export", "--from-dir", codes, "--dynamic-range", "sdr"}, hint);
+    {
+        const CliRun r = RunAll({"export", "--from-dir", codes, "-o", (dir / "from_codes").string(), "--format", "png16"}, dir / "from_codes.log");
+        INFO(r.out);
+        REQUIRE(r.code == 0);
+        nlohmann::json j = ReadJson(dir / "from_codes" / Manifest::kFileName);
+        CHECK(j["colorspace"] == "pq");
+        CHECK(j["primaries"] == "bt2020");
+        CHECK(j["stage_params"]["dynamic_range"] == "auto");
+    }
+    {  // the SDR from HDR folder is SDR BT.709: comfyui takes it, it has no HDR codes
+        const CliRun r = RunAll({"export", "--from-dir", (dir / "sdr").string(), "-o", (dir / "from_sdr").string(), "--preset", "comfyui"}, dir / "from_sdr.log");
+        INFO(r.out);
+        CHECK(r.code == 0);
+    }
+    refused("from_sdr_hdr", {"export", "--from-dir", (dir / "sdr").string(), "--dynamic-range", "hdr"},
+            "export: " + (dir / "sdr").string() + ": the pass is SDR (srgb / bt709): it holds no HDR codes - export it without --dynamic-range hdr");
+    refused("from_legacy_hdr", {"export", "--from-dir", (dir / "sdr2020").string(), "--dynamic-range", "hdr"},
+            "export: " + (dir / "sdr2020").string() + ": the pass is SDR (srgb): it holds no HDR codes - export it without --dynamic-range hdr");
+    const std::string wideDir = (dir / "wide").string();
+    refused("from_wide_hdr", {"export", "--from-dir", wideDir, "--dynamic-range", "hdr"},
+            "export: " + wideDir + ": the pass is not HDR (srgb / bt2020): its codes are written as they are anyway - export it without --dynamic-range hdr");
+    refused("from_wide_comfy", {"export", "--from-dir", wideDir, "--preset", "comfyui"},
+            "export: " + wideDir + ": the comfyui preset takes SDR BT.709, and the pass holds srgb / bt2020 codes, which are not converted - export them as "
+                                   "they are without the preset");
+    ColourPassSpec logSpec;
+    logSpec.kind = PassKind::ColorSource;
+    logSpec.colorspace = "log";
+    logSpec.primaries = "bt2020";
+    const std::string logDir = WriteColourPass(dir / "log_pass", logSpec).string();
+    refused("from_log_sdr", {"export", "--from-dir", logDir, "--dynamic-range", "sdr"},
+            "export: " + logDir + ": SDR is not available for the log / bt2020 codes of the pass: wide gamut and log curves are not converted - export them "
+                                  "as they are without --dynamic-range sdr");
+    {  // a pass of no colour has no dynamic range
+        Manifest mask = Manifest::ForPass(PassKind::Mask, 8, 4, FileFormat::Png);
+        PassWriter writer(dir / "mask", mask);
+        writer.WriteFrame(0, MakePassImage(PassKind::Mask, 8, 4, PixelType::U8));
+        writer.Finish();
+    }
+    refused("from_mask_sdr", {"export", "--from-dir", (dir / "mask").string(), "--dynamic-range", "sdr"},
+            "export: --dynamic-range applies to colour passes (" + (dir / "mask").string() + " holds mask)");
+    // a PQ source whose frames turn SDR at frame 6: its export stops there; the frames before it are exported
+    ClipSpec turning = Small("prores_ks", "yuv422p10le", 10);
+    turning.color = Tags(9, 9, 16);
+    turning.frameColor = [](int64_t i) { return i < 6 ? Tags(9, 9, 16) : Tags(1, 1, 1); };
+    const auto turningClip = WriteFlatClip(dir / "turning.mov", turning, FlatPicture{kGrey573, {}});
+    {
+        const CliRun r = RunAll({"export", "-i", turningClip.string(), "-o", (dir / "turning").string()}, dir / "turning.log");
+        INFO(r.out);
+        CHECK(r.code != 0);
+        CHECK_THAT(r.out, ContainsSubstring("export: " + turningClip.string() + ": frame 6 and on are SDR"));
+        CHECK_FALSE(std::filesystem::exists(dir / "turning" / "color_source_000006.exr"));  // no SDR frame under pq
+    }
+    CHECK(exported("turning_head", turningClip.string(), {"--range", "0-5"})["frame_count"] == 6);
+}
+
+// I22 (tc-plan §4.5, §7.2, D9): compare reads a video in its domain - a PQ one as its codes (MeasureDecode), not as SDR from HDR. Against
+// its own export (the codes in half floats) the frames agree to the rounding of F16 (PSNR >= 70 dB: compare reads the video in F32, so
+// never infinite); against its SDR from HDR the domains differ - a warning and a low PSNR. Y weighs PQ codes by BT.709: said. The JSON
+// names the domains (two SDR sources keep their JSON: TC-1's guard I30); SDR BT.709 from HDR and an SDR video are one domain.
+TEST_CASE("compare measures codes: PQ against its exported codes agree, against SDR warns", "[integration][hdr][sdr1][cli][compare]") {
+    const auto dir = Dir("compare");
+    const auto pq = PqFfv1(dir, "pq.mkv");
+    const std::string p = pq.string();
+    REQUIRE(RunAll({"export", "-i", p, "-o", (dir / "codes").string()}, dir / "codes.log").code == 0);
+    REQUIRE(RunAll({"export", "-i", p, "-o", (dir / "sdr").string(), "--dynamic-range", "sdr"}, dir / "sdr.log").code == 0);
+    const std::string warning = "PSNR measures the difference of the domains";
+    auto compare = [&](const std::string& ref, const std::string& test, const char* name) {
+        const auto json = dir / (std::string(name) + ".json");
+        const CliRun r = RunAll({"compare", "--ref", ref, "--test", test, "-q", "--json", json.string()}, dir / (std::string(name) + ".log"));
+        INFO(r.out);
+        REQUIRE(r.code == 0);
+        return std::pair{r, ReadJson(json)};
+    };
+    auto domain = [](const char* cs, const char* primaries) { return nlohmann::json{{"colorspace", cs}, {"primaries", primaries}}; };
+    auto domains = [&](const nlohmann::json& j, const char* ref, const char* refP, const char* test, const char* testP, bool same) {
+        return j.contains("domain") && j.at("domain") == nlohmann::json{{"reference", domain(ref, refP)}, {"test", domain(test, testP)}, {"same", same}};
+    };
+    const auto [same, sj] = compare(p, (dir / "codes").string(), "codes");
+    {
+        INFO(same.out);
+        CHECK(sj.at("summary").at("psnr_y_mean").get<double>() >= 70.0);
+        CHECK(sj.at("summary").at("psnr_y_min").get<double>() >= 70.0);
+        CHECK(sj.at("summary").at("psnr_rgb_mean").get<double>() >= 70.0);
+        CHECK_THAT(same.out, !ContainsSubstring(warning));
+        CHECK_THAT(same.out, ContainsSubstring("luma:        Y weighs the pq codes by BT.709 (0.2126, 0.7152, 0.0722)"));
+        CHECK(domains(sj, "pq", "bt2020", "pq", "bt2020", true));
+    }
+    const auto [other, oj] = compare(p, (dir / "sdr").string(), "sdr");
+    {
+        INFO(other.out);
+        CHECK(oj.at("summary").at("psnr_y_mean").get<double>() < 40.0);
+        CHECK_THAT(other.out, ContainsSubstring("compare: --ref holds pq / bt2020 and --test srgb / bt709"));
+        CHECK_THAT(other.out, ContainsSubstring(warning));
+        CHECK_THAT(other.out, ContainsSubstring("luma:        Y weighs the pq codes by BT.709"));
+        CHECK(domains(oj, "pq", "bt2020", "srgb", "bt709", false));
+    }
+    const auto [self, selfJ] = compare(p, p, "self");  // one video: one domain
+    CHECK_THAT(self.out, !ContainsSubstring(warning));
+    CHECK(domains(selfJ, "pq", "bt2020", "pq", "bt2020", true));
+    // an SDR video against SDR BT.709 from HDR: one domain (unsaid primaries against bt709), no word of PQ
+    const auto sdrClip = WriteClip(dir / "sdr.mkv", Small("ffv1", "yuv420p10le"));
+    const auto [sdrPair, pj] = compare(sdrClip.string(), (dir / "sdr").string(), "sdr_pair");
+    CHECK_THAT(sdrPair.out, !ContainsSubstring(warning));
+    CHECK_THAT(sdrPair.out, !ContainsSubstring("luma:"));
+    CHECK(domains(pj, "srgb", "", "srgb", "bt709", true));
+    // ICtCp: its codes nothing reads - compared as before (the SDR reading), no domain in its JSON
+    const auto ictcp = PqFfv1(dir, "ictcp.mkv", {}, Tags(14, 9, 16)).string();
+    const auto [ict, ij] = compare(ictcp, ictcp, "ictcp");
+    CHECK_FALSE(ij.contains("domain"));
+    CHECK_THAT(ict.out, !ContainsSubstring("luma:"));
 }
 
 // G2 (tc-plan §7.2) [gpu]: h264_nvenc writes the result of processing a PQ source as SDR BT.709 - 1/1/1 in its VUI and in MP4's colr -

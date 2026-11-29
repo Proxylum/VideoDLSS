@@ -1,9 +1,13 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <string>
 
 #include "passes/Manifest.h"
+#include "passes/PassImage.h"
+#include "passes/PassSequence.h"
 
 using namespace dlssvid;
 
@@ -301,4 +305,51 @@ TEST_CASE("PassColourMismatch over legacy and HDR readings", "[passes][manifest]
     // codes of a wide gamut and of a log curve
     CHECK(PassColourMismatch(pass("log", "bt2020"), PassColour{"log", "bt2020"}, "color_sr").empty());
     CHECK_FALSE(PassColourMismatch(pass("srgb", "bt2020"), PassColour{"log", "bt2020"}, "color_sr").empty());
+}
+
+// U26 (TASK-0082, HDR step TC-2; tc-plan §4.5): a pass of a name dlssvid does not know is colour when its manifest says so - srgb, as
+// before, and the codes pq / hlg / log of an HDR or log source (TC-2's export writes them): in PNG16 its [0, 1] samples go full range,
+// 0.5 -> 32768, and read back to the same 0.5 (PassReader hands the codes; a reader scales them, as compare does). A colorspace of no
+// colour keeps the values as they are: 0.5 rounds to 1 of 65535.
+TEST_CASE("A pass of an unknown name with colorspace pq, hlg or log is normalised in PNG16", "[passes][manifest][hdr]") {
+    auto roundTrip = [](const std::string& colorspace) {
+        const auto dir = Tmp(("unknown_" + (colorspace.empty() ? std::string("none") : colorspace)).c_str());
+        std::filesystem::remove_all(dir);
+        Manifest m = Manifest::ForPass(PassKind::ColorSr, 4, 2, FileFormat::Png);
+        m.pass = "grade";  // no PassKind of that name
+        m.colorspace = colorspace;
+        m.filePattern.clear();
+        REQUIRE_FALSE(m.Kind());
+        REQUIRE(m.pixelType == PixelType::U16);
+        PassImage img;
+        img.Allocate(4, 2, PixelType::F32, {"R", "G", "B"});
+        for (uint32_t y = 0; y < 2; ++y)
+            for (uint32_t x = 0; x < 4; ++x)
+                for (size_t c = 0; c < 3; ++c) img.Set(x, y, c, 0.5f);
+        img.Set(3, 1, 0, 1.0f);
+        {
+            PassWriter w(dir, m);
+            w.WriteFrame(0, img);
+            w.Finish();
+        }
+        const PassImage back = PassReader::Open(dir).ReadFrame(0);
+        REQUIRE(back.type == PixelType::U16);
+        std::filesystem::remove_all(dir);
+        return back;
+    };
+    for (const char* cs : {"pq", "hlg", "log", "srgb"}) {
+        INFO(cs);
+        const PassImage back = roundTrip(cs);
+        CHECK(back.Get(0, 0, 0) == 32768.0f);
+        CHECK(back.Get(2, 1, 2) == 32768.0f);
+        CHECK(back.Get(3, 1, 0) == 65535.0f);
+        const PassImage f = back.ConvertNormalizedTo(PixelType::F32);
+        CHECK(std::fabs(f.Get(0, 0, 1) - 0.5f) <= 0.5f / 65535.0f);
+    }
+    for (const char* cs : {"linear", ""}) {  // not colour: the values as they are
+        INFO(cs);
+        const PassImage back = roundTrip(cs);
+        CHECK(back.Get(0, 0, 0) <= 1.0f);
+        CHECK(back.Get(3, 1, 0) == 1.0f);
+    }
 }

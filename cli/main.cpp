@@ -410,8 +410,9 @@ struct ExportArgs {
     std::string preset;   // nuke|comfyui|rawdlss
     std::string range;
     std::string depthDir, mvDir;  // for the nuke preset
-    std::string matrix = "auto";  // bt601|bt709|auto
+    std::string matrix = "auto";  // bt601|bt709|bt2020|auto
     std::string colorRange = "auto";
+    std::string dynamicRange = "auto";  // TASK-0082: auto|hdr|sdr - an HDR source's codes as they are, or SDR from HDR
     std::string pixelType;  // override sample type
     std::string passName, convention, size;  // for --from-dir without manifest
     bool yUp = false;                        // --from-dir motion vectors point y up (sets mv.y_up)
@@ -438,12 +439,50 @@ int ExportControlMask(const ExportArgs& a, const Manifest& base, const PassReade
     return 0;
 }
 
+DynamicRange ParseDynamicRange(const std::string& s) {
+    if (s == "auto") return DynamicRange::Auto;
+    if (s == "hdr") return DynamicRange::Hdr;
+    if (s == "sdr") return DynamicRange::Sdr;
+    Throw("--dynamic-range must be auto|hdr|sdr");
+}
+
+// TASK-0082 (HDR step TC-2): what a colour pass folder exports as. A pass is not converted: an SDR one (srgb without primaries: the
+// legacy reading's; srgb / bt709: SDR BT.709, of HDR too) goes as before, codes (pq / hlg, log, srgb under other primaries) as they are;
+// SDR of HDR codes is read from the video (tc-plan §4.5, D13).
+void RequireFolderColour(const Manifest& m, DynamicRange mode, bool sdrPreset, const std::string& where) {
+    const std::string cs = m.colorspace.empty() ? std::string("srgb") : m.colorspace;
+    const std::string held = m.primaries.empty() ? cs : cs + " / " + m.primaries;
+    const bool hdr = cs == "pq" || cs == "hlg";
+    if ((m.primaries.empty() && !hdr && cs != "log") || (cs == "srgb" && m.primaries == "bt709")) {
+        if (mode == DynamicRange::Hdr) Throw(where + ": the pass is SDR (" + held + "): it holds no HDR codes - export it without --dynamic-range hdr");
+        return;
+    }
+    if (hdr) {
+        if (sdrPreset || mode == DynamicRange::Sdr)
+            Throw(where + ": the pass holds the HDR codes " + held + " as they are, and a pass is not converted - SDR from HDR is read from the "
+                          "video: export --input <video> --preset comfyui (or --dynamic-range sdr)");
+        return;
+    }
+    // wide gamut, log
+    if (mode == DynamicRange::Hdr)
+        Throw(where + ": the pass is not HDR (" + held + "): its codes are written as they are anyway - export it without --dynamic-range hdr");
+    if (sdrPreset)
+        Throw(where + ": the comfyui preset takes SDR BT.709, and the pass holds " + held +
+              " codes, which are not converted - export them as they are without the preset");
+    if (mode == DynamicRange::Sdr)
+        Throw(where + ": SDR is not available for the " + held + " codes of the pass: wide gamut and log curves are not converted - export them as "
+                      "they are without --dynamic-range sdr");
+}
+
 int CmdExport(const ExportArgs& a) {
     if (a.input.empty() == a.fromDir.empty()) Throw("export: give exactly one of --input <video> or --from-dir <pass folder>");
     if (a.yUp && a.fromDir.empty()) Throw("export: --y-up applies to a --from-dir motion-vector folder");
     const auto preset = ParseExportPreset(a.preset);
     if (!preset) Throw("--preset must be nuke|comfyui|rawdlss");
     const FrameRange range = ParseRangeOrThrow(a.range);
+    const DynamicRange mode = ParseDynamicRange(a.dynamicRange);
+    const bool sdrPreset = *preset == ExportPreset::ComfyUi;
+    if (mode == DynamicRange::Hdr && sdrPreset) Throw("export: --dynamic-range hdr does not go with the comfyui preset: it takes SDR");
 
     // Colour from a video file.
     std::unique_ptr<VideoDecoder> decoder;
@@ -457,11 +496,16 @@ int CmdExport(const ExportArgs& a) {
         decoder = std::make_unique<VideoDecoder>(a.input);
         decoder->RequireDecodable();  // TASK-0076: AV1 without NVDEC AV1 refused now, not after the preparation
         const auto& info = decoder->Info();
-        RequireColour(ResolveColor(info), ColourUse::Process, "export: " + a.input);  // TASK-0079: before the hash
-        ColorInfo ci = ResolveColor(info).Colour();
+        const std::string where = "export: " + a.input;
+        // TASK-0082 (HDR step TC-2): one plan - an HDR source's codes as they are by default, SDR from HDR for --dynamic-range sdr and
+        // the comfyui preset, wide gamut and log as their codes; a stop refused before the hash (tc-plan §4.5)
+        const ColorPlan plan = ResolveColor(info);
+        const ExportColour ec = ResolveExportColour(plan, mode, sdrPreset, where);
+        ColorInfo ci = ec.decode;
         if (a.matrix == "bt601") ci.matrix = ColorMatrix::Bt601;
         else if (a.matrix == "bt709") ci.matrix = ColorMatrix::Bt709;
-        else if (a.matrix != "auto") Throw("--matrix must be bt601|bt709|auto");
+        else if (a.matrix == "bt2020") ci.matrix = ColorMatrix::Bt2020;
+        else if (a.matrix != "auto") Throw("--matrix must be bt601|bt709|bt2020|auto");
         if (a.colorRange == "limited") ci.range = ColorRange::Limited;
         else if (a.colorRange == "full") ci.range = ColorRange::Full;
         else if (a.colorRange != "auto") Throw("--color-range must be limited|full|auto");
@@ -469,16 +513,24 @@ int CmdExport(const ExportArgs& a) {
         if (!k || !Spec(*k).isColor) Throw("from a video only colour passes can be exported (got '" + a.pass + "')");
         kind = *k;
         base = Manifest::ForPass(kind, info.width, info.height, FileFormat::Exr);
+        base.colorspace = ec.pass.colorspace;  // an SDR source: srgb, no primaries - as before
+        base.primaries = ec.pass.primaries;
         base.fps = info.frameRate;
         base.sourceFile = std::filesystem::path(a.input).filename().string();
         base.sourceHash = "sha256:" + Sha256File(a.input);
         base.stageParams = {{"matrix", std::string(ToString(ci.matrix))}, {"range", std::string(ToString(ci.range))}};
-        Log()->info("colour: {} {} range", ToString(ci.matrix), ToString(ci.range));
+        // the export's mode as it ran (the preset's SDR included) - not an SDR source's: its manifest stays as it was
+        if (!plan.legacy) base.stageParams["dynamic_range"] = std::string(ToString(sdrPreset ? DynamicRange::Sdr : mode));
+        if (plan.legacy) Log()->info("colour: {} {} range", ToString(ci.matrix), ToString(ci.range));
+        else
+            Log()->info("colour: {} {} range, {} - the pass holds {} / {}", ToString(ci.matrix), ToString(ci.range),
+                        ec.converted ? "SDR BT.709 from HDR" : "the codes as they are", ec.pass.colorspace, ec.pass.primaries);
         // Sequential source: frames must be requested in increasing order (skips are decoded and dropped).
-        source = [&, ci](int64_t frame, PassImage& out) {
+        source = [&, ci, plan, where](int64_t frame, PassImage& out) {
             CpuFrame f;
             while (nextFrame <= frame) {
                 if (!decoder->NextFrame(f)) return false;
+                RequireOneColourClass(*decoder, plan, where);  // TASK-0082: frames of another class are not exported as this one's
                 ++nextFrame;
             }
             out = YuvToRgb(f, ci, PixelType::F16);
@@ -489,8 +541,12 @@ int CmdExport(const ExportArgs& a) {
         ApplyYUp(*reader, a.yUp);
         base = reader->FrameManifest();  // frames come back y down (PassReader applies mv.y_up): the export must not carry the flag
         const auto k = base.Kind();
+        const bool colour = k && Spec(*k).isColor;
+        if (!colour && mode != DynamicRange::Auto)
+            Throw("export: --dynamic-range applies to colour passes (" + a.fromDir + " holds " + base.pass + ")");
         if (!k && base.pass == kControlMaskPass && base.IsStatic()) return ExportControlMask(a, base, *reader, *preset);
         if (!k) Throw("cannot re-export custom pass '" + base.pass + "'");
+        if (colour) RequireFolderColour(base, mode, sdrPreset, "export: " + a.fromDir);  // TASK-0082
         kind = *k;
         source = SourceFromReader(*reader);
         if (a.range.empty()) {
@@ -841,8 +897,12 @@ int main(int argc, char** argv) {
     exp->add_option("--range", ea.range, "frame range a-b (inclusive), a- or a");
     exp->add_option("--depth-dir", ea.depthDir, "depth pass folder for the nuke preset");
     exp->add_option("--mv-dir", ea.mvDir, "motion-vector pass folder for the nuke preset");
-    exp->add_option("--matrix", ea.matrix, "colour matrix for YUV->RGB: bt601 | bt709 | auto")->default_val("auto");
+    exp->add_option("--matrix", ea.matrix, "colour matrix for YUV->RGB: bt601 | bt709 | bt2020 | auto")->default_val("auto");
     exp->add_option("--color-range", ea.colorRange, "limited | full | auto")->default_val("auto");
+    exp->add_option("--dynamic-range", ea.dynamicRange,
+                    "auto (an HDR video's PQ / HLG codes as they are, wide gamut and log under their tags, SDR as SDR) | hdr (the HDR codes; "
+                    "refused for other sources) | sdr (SDR BT.709 from HDR, as the comfyui preset takes it); a pass folder is exported as it is")
+        ->default_val("auto");
     exp->add_option("--pixel-type", ea.pixelType, "u8 | u16 | f16 | f32 (override)");
     exp->add_option("--scan-pass", ea.passName, "--from-dir without manifest: pass name");
     exp->add_option("--scan-convention", ea.convention, "--from-dir without manifest: raw | dlss");

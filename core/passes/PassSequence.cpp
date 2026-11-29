@@ -22,10 +22,11 @@ PassWriter::PassWriter(const std::filesystem::path& dir, Manifest manifest) : di
         manifest_.filePattern = manifest_.pass + "_%06d" + ExtensionFor(manifest_.format, manifest_.pixelType, manifest_.channels.size());
     if (manifest_.format == FileFormat::Png && manifest_.pixelType != PixelType::U8 && manifest_.pixelType != PixelType::U16)
         Throw("PassWriter: PNG cannot store " + std::string(ToString(manifest_.pixelType)));
-    // A pass name we do not know is colour when its manifest says so (an imported sRGB sequence); the control mask's samples mean
-    // [0, 1] as well (PR-8: its export as floats).
+    // A pass name we do not know is colour when its manifest says so (an imported sRGB sequence; TASK-0082: or the codes pq / hlg / log
+    // of an HDR, log source - [0, 1] signals all the same); the control mask's samples mean [0, 1] as well (PR-8: its export as floats).
     const auto kind = manifest_.Kind();
-    normalized_ = kind ? NormalizedSamples(*kind) : manifest_.colorspace == "srgb" || manifest_.pass == kControlMaskPass;
+    const std::string& cs = manifest_.colorspace;
+    normalized_ = kind ? NormalizedSamples(*kind) : cs == "srgb" || cs == "pq" || cs == "hlg" || cs == "log" || manifest_.pass == kControlMaskPass;
     // Frames reaching a writer are in the project convention (PassReader negates y-up motion vectors on read), so a pass
     // written by dlssvid never carries mv.y_up - even when its manifest was copied from a y-up reader.
     manifest_.mv.yUp = false;
