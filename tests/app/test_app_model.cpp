@@ -12082,4 +12082,18 @@ TEST_CASE("FlowLayout: the least width is the widest shown item, the rest wraps,
     wide->setSizePolicy(keep);
     CHECK(flow->minimumSize().width() == 300);
     CHECK(flow->heightForWidth(300) == 20 + 4 + 20);  // a, b, c, then its place
+    // the items of a line are centred on it: «Почти склейки:» beside the taller chips
+    QWidget row;
+    row.setAttribute(Qt::WA_DontShowOnScreen);
+    auto* nearRow = new FlowLayout(&row, 6, 4);
+    auto* label = new QWidget(&row);
+    label->setFixedSize(30, 10);
+    nearRow->addWidget(label);
+    auto* chip = new QWidget(&row);
+    chip->setFixedSize(40, 20);
+    nearRow->addWidget(chip);
+    row.show();
+    nearRow->setGeometry(QRect(0, 0, 100, 20));
+    CHECK(label->geometry() == QRect(0, 5, 30, 10));
+    CHECK(chip->geometry() == QRect(36, 0, 40, 20));
 }
