@@ -74,6 +74,7 @@
 #include "ParamText.h"
 #include "PresetMenu.h"
 #include "PresetStore.h"
+#include "FlowLayout.h"
 #include "NrPreviewBar.h"
 #include "PreviewRunner.h"
 #include "ProcessingPanel.h"
@@ -12039,4 +12040,46 @@ TEST_CASE("ProjectPanel at 900 px under the theme: every stage card fits the vie
     model.setStageParam("scenes", "threshold", 0.9);
     model.refreshPlan();
     fit("five near cuts", 900, 700, [&](ProjectPanel& panel) { CHECK(visibleChips(panel) == 5); });
+}
+
+// TASK-0085: FlowLayout, the row the stage cards wrap with - never wider than its widest shown item, the rest on the next lines, its
+// height for the width; a hidden item takes no place unless its size policy keeps it; its preferred size is its least one unless
+// asked for one line (the card's head)
+TEST_CASE("FlowLayout: the least width is the widest shown item, the rest wraps, a hidden item takes no place unless kept", "[app][layout]") {
+    App();
+    QWidget host;
+    host.setAttribute(Qt::WA_DontShowOnScreen);
+    auto* flow = new FlowLayout(&host, 6, 4);
+    auto item = [&](int width) {
+        auto* w = new QWidget(&host);
+        w->setFixedSize(width, 20);
+        flow->addWidget(w);
+        return w;
+    };
+    QWidget* a = item(100);
+    QWidget* b = item(60);
+    QWidget* c = item(80);
+    host.show();
+    CHECK(flow->minimumSize().width() == 100);
+    CHECK(flow->sizeHint() == flow->minimumSize());  // a row in a stretching column asks its column for no more
+    CHECK(flow->heightForWidth(252) == 20);          // 100 + 6 + 60 + 6 + 80: one line
+    CHECK(flow->heightForWidth(251) == 20 + 4 + 20);  // the last one on the next
+    CHECK(flow->heightForWidth(100) == 3 * 20 + 2 * 4);
+    flow->setGeometry(QRect(0, 0, 170, flow->heightForWidth(170)));
+    CHECK(a->geometry() == QRect(0, 0, 100, 20));
+    CHECK(b->geometry() == QRect(106, 0, 60, 20));
+    CHECK(c->geometry() == QRect(0, 24, 80, 20));
+    flow->setOneLineHint(true);
+    CHECK(flow->sizeHint() == QSize(252, 20));
+    // a hidden item takes no place, one whose size policy keeps it does
+    QWidget* wide = item(300);
+    wide->hide();
+    CHECK(flow->minimumSize().width() == 100);
+    CHECK(flow->sizeHint() == QSize(252, 20));
+    CHECK(flow->heightForWidth(252) == 20);
+    QSizePolicy keep = wide->sizePolicy();
+    keep.setRetainSizeWhenHidden(true);
+    wide->setSizePolicy(keep);
+    CHECK(flow->minimumSize().width() == 300);
+    CHECK(flow->heightForWidth(300) == 20 + 4 + 20);  // a, b, c, then its place
 }
