@@ -20,6 +20,8 @@ public:
     // buttons) takes no width from its neighbours; `true`: all the items on one line - a row in a column that gets its preferred
     // width where the card has room (the head's «Пресет ▾» / «Сбросить»: on one line then, wrapped only at the panel's least width)
     void setOneLineHint(bool on);
+    void setSpacing(int spacing) override;  // both, between the items of a line and between the lines
+    int spacing() const override;           // between the items of a line
 
     void addItem(QLayoutItem* item) override;
     int count() const override;

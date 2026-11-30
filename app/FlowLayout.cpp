@@ -48,6 +48,13 @@ void FlowLayout::setOneLineHint(bool on) {
     invalidate();
 }
 
+void FlowLayout::setSpacing(int spacing) {
+    hSpacing_ = vSpacing_ = spacing;
+    invalidate();
+}
+
+int FlowLayout::spacing() const { return hSpacing_; }
+
 QSize FlowLayout::sizeHint() const {
     if (!oneLineHint_) return minimumSize();
     int width = 0, height = 0;

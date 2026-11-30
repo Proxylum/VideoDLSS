@@ -89,13 +89,13 @@ NrPreviewBar::NrPreviewBar(AppModel& model, PreviewRunner& runner, QWidget* pare
     auto* pair = new QHBoxLayout(beforePair_);
     pair->setContentsMargins(0, 0, 0, 0);
     pair->setSpacing(6);
-    beforeLabel_ = new QLabel(tr("До:"), beforePair_);
-    SetRole(beforeLabel_, "hint");
+    auto* beforeLabel = new QLabel(tr("До:"), beforePair_);
+    SetRole(beforeLabel, "hint");
     before_ = new QComboBox(beforePair_);
     before_->addItem(tr("Текущее улучшение"), "nr");
     before_->addItem(tr("Апскейл"), "sr");
     before_->setToolTip(tr("Что показать на стороне «до» шторки"));
-    pair->addWidget(beforeLabel_);
+    pair->addWidget(beforeLabel);
     pair->addWidget(before_);
     save_ = Small(tr("Сохранить кадр…"), this);
     save_->setToolTip(tr("Сохранить кадр превью под курсором в PNG 16 бит или EXR"));
@@ -218,9 +218,7 @@ void NrPreviewBar::refresh() {
                                  .arg(prep->upstream.join(", ")));
     }
     const bool has = shown.has_value();
-    beforeLabel_->setVisible(has);
-    before_->setVisible(has);
-    beforePair_->setVisible(has);  // hidden, it takes no place in the row (and no gap)
+    beforePair_->setVisible(has);  // «До:» and its list; hidden, it takes no place in the row (and no gap)
     {
         const QSignalBlocker b(before_);
         // NR's input: the upscale's color_sr, or the source with the upscale switched off (TASK-0074, AppModel::nrPreviewBefore)

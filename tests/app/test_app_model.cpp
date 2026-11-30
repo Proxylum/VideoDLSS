@@ -11904,9 +11904,10 @@ TEST_CASE("Passthrough notes follow the project's encoder: hevc_nvenc gives no 8
 // the scroll area's viewport and the panel scrolled sideways. Each card's least width with the content's margins fits the viewport -
 // with the vertical scroll bar and without, «Ещё настройки» open, the engineer mode, a shown NR preview with the cursor outside it,
 // the chips of cuts and of near ones; the head's subtitle and buttons wrap without running into each other, and keep one line where
-// the panel is wide; the NR preview's rows are never wider than their widest control. Measured with the system's fonts: ctest runs it
-// as app.real_fonts on the windows platform (tests/CMakeLists.txt) - the offscreen one draws every glyph as a box.
-TEST_CASE("ProjectPanel at 900 px under the theme: every stage card fits the viewport, nothing scrolls sideways", "[app][panel][theme][regression][.real-fonts]") {
+// the panel is wide; no wrapped text of a card is cut at fewer lines than it needs; the NR preview's rows are never wider than their
+// widest control. Measured with the system's fonts: ctest runs it as app.real_fonts on the windows platform (tests/CMakeLists.txt) -
+// the offscreen one draws every glyph as a box. Its only tag is the hidden one: an «[app]» run on the offscreen platform leaves it out.
+TEST_CASE("ProjectPanel at 900 px under the theme: every stage card fits the viewport, nothing scrolls sideways", "[.real-fonts]") {
     App();
     INFO("platform " << QGuiApplication::platformName().toStdString() << ": the widths of text need a font database (QT_QPA_PLATFORM=windows)");
     REQUIRE_FALSE(QFontInfo(QApplication::font()).family().isEmpty());
@@ -11980,7 +11981,13 @@ TEST_CASE("ProjectPanel at 900 px under the theme: every stage card fits the vie
             const QRect head = grid->itemAtPosition(0, 1)->geometry();  // the head's column, beside the switch and before the form
             CHECK(head.contains(title->geometry()));
             CHECK(head.contains(subtitle->geometry()));
-            CHECK(subtitle->height() >= subtitle->heightForWidth(subtitle->width()));  // all its lines, not cut at one
+            // every wrapped text of the card has the lines it needs at its width: the subtitle, the states of the side column (laid
+            // out at the top of their cell, they get their size hint's height), the notes, the preview's status
+            for (QLabel* l : card->findChildren<QLabel*>())
+                if (l->isVisible() && l->wordWrap()) {
+                    INFO("«" << l->text().toStdString() << "» " << l->width() << " x " << l->height());
+                    CHECK(l->height() >= l->heightForWidth(l->width()));
+                }
             QList<QPushButton*> tools;
             for (QPushButton* b : card->findChildren<QPushButton*>(Qt::FindDirectChildrenOnly))
                 if (b->isVisible() && (b->text() == reset || b->text() == preset)) tools << b;
@@ -12105,4 +12112,9 @@ TEST_CASE("FlowLayout: the least width is the widest shown item, the rest wraps,
     nearRow->setGeometry(QRect(0, 0, 100, 20));
     CHECK(label->geometry() == QRect(0, 5, 30, 10));
     CHECK(chip->geometry() == QRect(36, 0, 40, 20));
+    nearRow->setSpacing(10);  // QLayout's own setter sets both spacings
+    CHECK(nearRow->spacing() == 10);
+    CHECK(nearRow->heightForWidth(60) == 10 + 10 + 20);  // the label's line, then the chip's
+    nearRow->setGeometry(QRect(0, 0, 100, 20));
+    CHECK(chip->x() == 40);
 }

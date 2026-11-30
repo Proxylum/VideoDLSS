@@ -34,4 +34,4 @@
 
 Build: `-DDLSSVID_BUILD_APP=ON` (default) with `QT_ROOT` pointing at `.../Qt/6.8.x/msvc2022_64`;
 without Qt the GUI is skipped with a warning. `windeployqt` runs post-build, so the executable
-starts from the build tree. Tests: `tests/app/` (offscreen platform).
+starts from the build tree. Tests: `tests/app/` (offscreen platform; the cases tagged `[.real-fonts]`, which measure text, run as ctest `app.real_fonts` on the windows platform with their windows off screen: offscreen has no font database on Windows).
