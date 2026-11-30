@@ -120,13 +120,15 @@ public:
     bool colourStopSaid() const { return colourStopSaid_; }
     ColourStop colourStopSaidKind() const { return colourStopSaidKind_; }  // what the plan error said (NoContainerTags: the output, not the stages)
     // TASK-0083 (HDR step TC-3): the label (source.format) this reading of the source gives the passes of each role - the colour stages'
-    // (ColourToken) and the guides' (GuideToken; scenes, depth, flow) -, the plan's probe's; "" for an SDR source, a stopped one and
-    // without a probe. The versions panel marks the versions made otherwise (VersionColourText).
+    // (ColourToken) and the guides' (GuideToken; scenes, depth, flow) -, the plan's probe's; "" for an SDR source, a stopped one,
+    // without a probe and for a source not decoded here (CheckDecodeSupport's refusal or the viewport's NVDEC verdict: refreshPlan
+    // returns before the labels). The versions panel marks the versions made otherwise (VersionColourText).
     const std::string& colourLabel() const { return colourLabel_; }
     const std::string& guideLabel() const { return guideLabel_; }
     // review r2 of TC-3: the hash of the file those labels read (the project's SourceHash, the one the plan compares its passes with),
-    // set with them - also when the plan fails after the probe (a parameter the schema refuses, a container without colour tags: the
-    // labels stand, the plan has no hash): the versions panel marks no version of another file at the source's path; "" without a probe
+    // set with them - also when the plan fails after the labels (a parameter the schema refuses, a container without colour tags: the
+    // labels stand, the plan has no hash): the versions panel marks no version of another file at the source's path; "" when the
+    // labels are (no probe, a source not decoded here)
     const std::string& labelsHash() const { return labelsHash_; }
     // TASK-0079: the plan's notes in Russian (the source's, and passing it through what the output loses; TC-2: what processing does to
     // it): a soft label, no blocker

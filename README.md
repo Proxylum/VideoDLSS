@@ -379,9 +379,10 @@ stage of a built plan refuses to run (the depth or vectors pass of a stage off, 
 SDR BT.709 from HDR, as `convert.to_sdr` does, while the result is written as it is, with its HDR (its notes say so). Passes record
 the reading in `source.format` (`yuv420p10+c.pq.sdr1`, a guide `yuv420p10+g.pq.sdr1`; wide gamut `+c.2020`, log `+c.log`), also
 those of a standalone stage command: a pass of such a source made by an earlier version is recomputed, the old one kept as a version (a
-pass of an earlier `process`, labelled without a colour token: the stage card «пересчёт: изменилось чтение цвета HDR-источника», the
-versions panel «предыдущая · сделан до учёта цвета HDR-источника»; one of an earlier standalone stage command or an imported one carries
-no label: «предыдущая · без метки цвета источника»); a
+pass labelled without a colour token - an earlier `process`'s, or an earlier `dlssvid scenes`' scene list, labelled as `process` labels
+it: the stage card «пересчёт: изменилось чтение цвета HDR-источника», the versions panel «предыдущая · сделан до учёта цвета
+HDR-источника»; one of the other earlier standalone stage commands - upscale, nr, fg, depth, flow - or an imported one carries no label:
+«предыдущая · без метки цвета источника»); a
 colour pass of another reading is refused by the stage that reads it ("<pass> was made before HDR and wide-gamut sources were read -
 recompute it", or what it holds against what the source reads as); a depth or vectors pass of a stage off labelled with another
 reading is a plan error, an unlabelled one and a scene list of another reading are noted (they may be the user's own). Frames that
