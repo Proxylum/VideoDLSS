@@ -8,9 +8,10 @@ namespace dlssvid {
 // A row of widgets that goes on to the next line where the width runs out (after Qt's flow layout example), for rows whose
 // length the content sets: the stage card's «Пресет ▾» / «Сбросить», the NR preview's buttons, the scene list's chips. Its least
 // width is its widest item and its height follows the width (heightForWidth). So such a row never makes the project panel wider
-// than its widest button - the card wraps it instead (TASK-0085: under the theme eight chips of cuts asked for 1462 px of the
-// 900 px panel). The items of a line are centred on it vertically; a hidden item takes no place unless its size policy keeps it
-// (retainSizeWhenHidden). No stretch: the lines start at the left.
+// than its widest button - the card wraps it instead (TASK-0085: under the theme eight chips of cuts on one line made their card
+// 1462 px wide, of the 866 the 900 px panel has for a card). The items of a line are centred on it vertically, each at the height of
+// its size hint - so no item whose height follows its width (a wrapped label): it would be cut; a hidden item takes no place unless
+// its size policy keeps it (retainSizeWhenHidden). No stretch: the lines start at the left.
 class FlowLayout : public QLayout {
 public:
     explicit FlowLayout(QWidget* parent = nullptr, int hSpacing = 6, int vSpacing = 4);

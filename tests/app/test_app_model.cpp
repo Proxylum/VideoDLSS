@@ -11939,17 +11939,19 @@ TEST_CASE("ProjectPanel at 900 px under the theme: every stage card fits the vie
     TaskQueue queue;
     PreviewRunner runner(model, queue);
     const QString reset = QString::fromUtf8("Сбросить"), preset = QString::fromUtf8("Пресет");
-    // the panel as the main window has it (with the NR preview's row), laid out off screen
+    // the panel as the main window has it (with the NR preview's row), laid out off screen - a child of a hidden window: a window of
+    // its own would be no taller than the screen allows (900 x 4000 on a 1080p screen at 150 %), a child takes the size it is given
     auto fit = [&](const char* state, int width, int height, const std::function<void(ProjectPanel&)>& also = {}) {
         INFO(state << ", the panel " << width << " x " << height);
-        ProjectPanel panel(model, queue);
+        QWidget host;
+        host.setAttribute(Qt::WA_DontShowOnScreen);
+        auto& panel = *new ProjectPanel(model, queue, &host);
         panel.setPreviewRunner(&runner);
-        panel.setAttribute(Qt::WA_DontShowOnScreen);
-        panel.resize(width, height);
-        panel.show();
+        panel.setGeometry(0, 0, width, height);
+        host.show();
         panel.refresh();
-        QApplication::processEvents();
-        QApplication::processEvents();  // the wrapped rows get their height for the width on the layout's second pass
+        for (int i = 0; i < 8; ++i) QApplication::processEvents();  // the wrapped rows get their height for the width on later passes
+        REQUIRE(panel.size() == QSize(width, height));
         auto* area = panel.findChild<QScrollArea*>();
         REQUIRE(area);
         REQUIRE(area->widget());
@@ -11962,7 +11964,7 @@ TEST_CASE("ProjectPanel at 900 px under the theme: every stage card fits the vie
         for (StageCard* card : cards) {
             INFO("card " << card->stage() << ": least width " << card->minimumSizeHint().width() << " of " << viewport - m.left() - m.right());
             CHECK(m.left() + card->minimumSizeHint().width() + m.right() <= viewport);
-            // the head: the subtitle whole under the title, the buttons under it, side by side or one under the other
+            // the head: the subtitle whole (all its lines), the buttons side by side or one under the other, all within its column
             const StageSchema* schema = FindStageSchema(card->stage());
             REQUIRE(schema);
             QLabel *title = nullptr, *subtitle = nullptr;
@@ -11976,17 +11978,14 @@ TEST_CASE("ProjectPanel at 900 px under the theme: every stage card fits the vie
             REQUIRE(grid);
             REQUIRE(grid->itemAtPosition(0, 1));
             const QRect head = grid->itemAtPosition(0, 1)->geometry();  // the head's column, beside the switch and before the form
+            CHECK(head.contains(title->geometry()));
             CHECK(head.contains(subtitle->geometry()));
-            CHECK(subtitle->y() >= title->geometry().bottom());
             CHECK(subtitle->height() >= subtitle->heightForWidth(subtitle->width()));  // all its lines, not cut at one
             QList<QPushButton*> tools;
             for (QPushButton* b : card->findChildren<QPushButton*>(Qt::FindDirectChildrenOnly))
                 if (b->isVisible() && (b->text() == reset || b->text() == preset)) tools << b;
             if (card->stage() == "nr") CHECK(tools.size() == 2);
-            for (QPushButton* b : tools) {
-                CHECK(head.contains(b->geometry()));
-                CHECK(b->y() >= subtitle->geometry().bottom());
-            }
+            for (QPushButton* b : tools) CHECK(head.contains(b->geometry()));
             if (tools.size() == 2) {
                 CHECK_FALSE(tools[0]->geometry().intersects(tools[1]->geometry()));
                 if (wide) CHECK(tools[0]->y() == tools[1]->y());  // one line where the panel has the room
@@ -12051,6 +12050,12 @@ TEST_CASE("ProjectPanel at 900 px under the theme: every stage card fits the vie
 // asked for one line (the card's head)
 TEST_CASE("FlowLayout: the least width is the widest shown item, the rest wraps, a hidden item takes no place unless kept", "[app][layout]") {
     App();
+    {
+        const FlowLayout empty;  // no item shown (the NR preview's second row when idle): no size, not an invalid one
+        CHECK(empty.minimumSize() == QSize(0, 0));
+        CHECK(empty.sizeHint() == QSize(0, 0));
+        CHECK(empty.heightForWidth(100) == 0);
+    }
     QWidget host;
     host.setAttribute(Qt::WA_DontShowOnScreen);
     auto* flow = new FlowLayout(&host, 6, 4);

@@ -36,7 +36,7 @@ bool FlowLayout::hasHeightForWidth() const { return true; }
 int FlowLayout::heightForWidth(int width) const { return arrange(QRect(0, 0, width, 0), false); }
 
 QSize FlowLayout::minimumSize() const {
-    QSize size;
+    QSize size(0, 0);  // no item shown (the NR preview's second row when idle): no size, not an invalid one
     for (const QLayoutItem* item : items_)
         if (!item->isEmpty()) size = size.expandedTo(item->minimumSize());
     const QMargins m = contentsMargins();
