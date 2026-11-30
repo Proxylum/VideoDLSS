@@ -680,9 +680,10 @@ void ProjectPanel::refreshVersions() {
         versionsGrid_->addWidget(new QLabel(HumanBytes(v.bytes), versionsRows_), row, 4);
         // TASK-0083 (HDR step TC-3): a version of a stage's pass made from another reading of the source's colour (before TC-2, by the
         // other role) - the current one too: a stage that is off says it nowhere else. A mask, a folder of the user's: no stage, no mark;
-        // a version of another file at the source's path neither (its hash: the stage card's «другой исходник», not another reading)
+        // a version of another file at the source's path neither (its hash: the stage card's «другой исходник», not another reading) -
+        // against the hash the labels were read with, which a plan failing after the probe keeps with them (its own is "") (review r2)
         const std::string want = stage.empty() ? std::string() : StageReadsGuideColour(stage) ? model_.guideLabel() : model_.colourLabel();
-        const std::string& hashNow = model_.plan().sourceHash;
+        const std::string& hashNow = model_.labelsHash();
         const bool otherFile = !v.sourceHash.empty() && !hashNow.empty() && v.sourceHash != hashNow;
         const QString colour = otherFile ? QString() : VersionColourText(v.sourceFormat, want);
         QString state;

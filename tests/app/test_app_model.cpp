@@ -12273,16 +12273,21 @@ TEST_CASE("The versions panel marks passes made before HDR was read", "[app][hdr
         const auto states = VersionStates(panel);
         CHECK(stateOf(states, "color_sr", true) == now + QString::fromUtf8(" · будет заменена") + sep + hdr);
         CHECK(toneOf(states, "color_sr", true) == "warn");
-        // R11: the versions card ends within what the panel shows of its content (a marked state on one line made it 998 px of 873; the
-        // scroll area widens its content to the card's least width, so the card's own width tells nothing) - a marked state wraps within
-        // its cell and is shown whole, the others keep one line
+        // R11: the versions card needs no more than what the panel shows of its content - its least width (a marked state on one line
+        // made it 998 px) from its place in the content up to the content's right margin within the viewport (review r2 of TC-3: not the
+        // card's right edge - the content takes the width of its widest card, under the app's theme an NR stage card's 918 px, which the
+        // versions card then fills; nor its least width against its own width - the scroll area widens its content to that) - a marked
+        // state wraps within its cell and is shown whole, the others keep one line
         REQUIRE_FALSE(states.empty());
         QWidget* card = states.begin()->second->parentWidget()->parentWidget();
         REQUIRE(card);
         QScrollArea* area = nullptr;
         for (QWidget* w = card; w && !area; w = w->parentWidget()) area = qobject_cast<QScrollArea*>(w);
         REQUIRE(area);
-        CHECK(card->mapTo(area, QPoint(card->width(), 0)).x() <= area->viewport()->mapTo(area, QPoint(area->viewport()->width(), 0)).x());
+        REQUIRE(area->widget());
+        REQUIRE(area->widget()->layout());
+        const int from = card->mapTo(area->widget(), QPoint(0, 0)).x(), margin = area->widget()->layout()->contentsMargins().right();
+        CHECK(from + card->minimumSizeHint().width() + margin <= area->viewport()->width());
         for (const auto& [key, label] : states) {
             const bool marked = label->text().contains(QString::fromUtf8("сделан")) || label->text().contains(QString::fromUtf8("метки"));
             CHECK(label->wordWrap() == marked);
@@ -12291,15 +12296,18 @@ TEST_CASE("The versions panel marks passes made before HDR was read", "[app][hdr
             CHECK(label->height() >= (marked ? label->heightForWidth(label->width()) : label->sizeHint().height()));
         }
     }
-    // the same model on a project of those passes whose video is missing: no plan, no labels - the versions are listed unmarked
+    // the same model on a project of those passes whose video is missing: no probe, no labels (nor their hash) - the versions are listed
+    // unmarked (a plan failing after the probe keeps the labels: review r2 below)
     {
         Project p = Project::Create(d / "missing.mkv", d / "pq_passes");
         p.Save(d / "missing.dlssvid.json");
+        REQUIRE_FALSE(pq.labelsHash().empty());  // the PQ project's, as it was
         pq.openProject(Q(d / "missing.dlssvid.json"));
         pq.refreshPlan();
         CHECK_FALSE(pq.planError().isEmpty());
         CHECK(pq.colourLabel().empty());
         CHECK(pq.guideLabel().empty());
+        CHECK(pq.labelsHash().empty());
         ProjectPanel panel(pq, queue);
         panel.refresh();
         const auto states = VersionStates(panel);
@@ -12322,6 +12330,7 @@ TEST_CASE("The versions panel marks passes made before HDR was read", "[app][hdr
         REQUIRE(model.planError().isEmpty());
         REQUIRE_FALSE(model.plan().sourceHash.empty());
         REQUIRE(model.colourLabel() == "yuv420p10+c.pq.sdr1");
+        CHECK(model.labelsHash() == model.plan().sourceHash);  // the labels' hash: the plan's
         rehash("sha256:" + std::string(64, 'e'));
         for (const auto& v : ListPassVersions(d / "pq_passes")) CHECK(v.sourceHash == "sha256:" + std::string(64, 'e'));
         {
@@ -12349,6 +12358,57 @@ TEST_CASE("The versions panel marks passes made before HDR was read", "[app][hdr
             CHECK(stateOf(states, "color_nr", false) == previous + sep + hdr);
             CHECK(stateOf(states, "depth_dlss", true) == now + sep + other);
             CHECK(stateOf(states, "color_fg", true) == now + sep + unlabelled);
+        }
+        // review r2 of TC-3: a plan that fails after the probe - a result in a container without colour tags (every stage off), a
+        // parameter the schema refuses - has no hash of its own and keeps the labels: the hash they were read with tells the versions of
+        // another file apart all the same, and those of this file are marked
+        const std::string mine = model.plan().sourceHash;
+        {
+            Project p = Project::Load(d / "pq.dlssvid.json");
+            p.resultVideo = d / "pq_result.avi";
+            p.Save(d / "pq_avi.dlssvid.json");
+        }
+        AppModel avi(true);
+        avi.openProject(Q(d / "pq_avi.dlssvid.json"));
+        avi.refreshPlan();
+        CHECK(avi.colourStopSaidKind() == ColourStop::NoContainerTags);
+        model.setStageEnabled("nr", true);
+        model.setStageParams("nr", nlohmann::json{{"backend", "stub"}, {"intensity", 9}});
+        model.refreshPlan();
+        CHECK(model.planError().contains("nr.intensity"));
+        for (AppModel* failed : {&avi, &model}) {
+            INFO((failed == &avi ? "avi" : "nr.intensity"));
+            CHECK_FALSE(failed->planError().isEmpty());
+            CHECK(failed->plan().sourceHash.empty());  // the plan's own: none
+            CHECK(failed->colourLabel() == "yuv420p10+c.pq.sdr1");
+            CHECK(failed->guideLabel() == "yuv420p10+g.pq.sdr1");
+            CHECK(failed->labelsHash() == mine);
+            rehash("sha256:" + std::string(64, 'e'));
+            {
+                ProjectPanel panel(*failed, queue);
+                panel.refresh();
+                const auto states = VersionStates(panel);
+                CHECK(states.size() == 9);
+                CHECK(stateOf(states, "color_sr", true) == now);
+                CHECK(toneOf(states, "color_sr", true) == "muted");
+                CHECK(stateOf(states, "color_nr", false) == previous);
+                CHECK(stateOf(states, "depth_dlss", true) == now);
+                for (const auto& [key, label] : states) {
+                    CHECK_FALSE(label->text().contains(QString::fromUtf8("сделан")));
+                    CHECK_FALSE(label->text().contains(QString::fromUtf8("метки")));
+                }
+            }
+            rehash(mine);
+            {
+                ProjectPanel panel(*failed, queue);
+                panel.refresh();
+                const auto states = VersionStates(panel);
+                CHECK(stateOf(states, "color_sr", true) == now + sep + hdr);
+                CHECK(toneOf(states, "color_sr", true) == "warn");
+                CHECK(stateOf(states, "color_nr", false) == previous + sep + hdr);
+                CHECK(stateOf(states, "depth_dlss", true) == now + sep + other);
+                CHECK(stateOf(states, "color_fg", true) == now + sep + unlabelled);
+            }
         }
         rehash("");
     }
@@ -12408,6 +12468,64 @@ TEST_CASE("The versions panel marks passes made before HDR was read", "[app][hdr
         CHECK(toneOf(states, "color_sr", true) == "warn");
         CHECK(stateOf(states, "color_sr", false) == previous);  // the version the run brings back: this reading's
         CHECK(toneOf(states, "color_sr", false) == "muted");
+    }
+    // review r2 of TC-3: the other way a card «ok» meets a marked current version - depth decides by its last pass (depth_dlss of this
+    // reading, reused) while its first one is of before TC-2 (a depth_raw brought back by «Вернуть»): «текущая · <mark>», warned, with
+    // neither «совпадает» nor the card's «переиспользуется»; the reused depth_dlss «совпадает» as before
+    {
+        const auto root = d / "reuse_passes";
+        Project p = Project::Create(PqClip(d, "reuse.mkv", RawTags{9, 9, 16, 1, 0}), root);
+        for (auto& st : p.stages) {
+            st.enabled = st.name == "depth";
+            if (st.name == "depth") st.params["backend"] = "stub";
+        }
+        p.resultVideo = d / "reuse_result.mkv";
+        p.codec = "ffv1";
+        p.Save(d / "reuse.dlssvid.json");
+        auto depthOf = [](const AppModel& model) -> const StageDecision* {
+            for (const auto& s : model.plan().stages)
+                if (s.name == "depth") return &s;
+            return nullptr;
+        };
+        std::string fp, hash;
+        {
+            AppModel model(true);
+            model.openProject(Q(d / "reuse.dlssvid.json"));
+            model.refreshPlan();
+            REQUIRE(model.planError().isEmpty());
+            REQUIRE(depthOf(model));
+            REQUIRE(depthOf(model)->outputs.back() == "depth_dlss");  // the stage decides by this pass alone
+            REQUIRE(depthOf(model)->sourceFormat == "yuv420p10+g.pq.sdr1");
+            fp = depthOf(model)->fingerprint;
+            hash = model.plan().sourceHash;
+        }
+        auto signed_ = [&](const char* name, PassKind kind, const char* label, const std::string& fingerprint) {
+            pass(root / name, kind, label);
+            Manifest m = Manifest::Load(root / name);
+            m.fingerprint = fingerprint;
+            m.sourceHash = hash;
+            m.Save(root / name);
+        };
+        signed_("depth_raw", PassKind::DepthRaw, "yuv420p10", "sha256:" + std::string(64, 'b'));  // `process` before TC-2, brought back
+        signed_("depth_dlss", PassKind::DepthDlss, "yuv420p10+g.pq.sdr1", fp);                    // TC-2's run of the stage
+        AppModel model(true);
+        model.openProject(Q(d / "reuse.dlssvid.json"));
+        model.refreshPlan();
+        REQUIRE(model.planError().isEmpty());
+        REQUIRE(depthOf(model));
+        REQUIRE(depthOf(model)->action == "reuse");
+        const AppModel::StageCardState card = model.cardState("depth");
+        REQUIRE(card.tone == "ok");
+        REQUIRE(card.state == QString::fromUtf8("переиспользуется"));
+        ProjectPanel panel(model, queue);
+        panel.refresh();
+        const auto states = VersionStates(panel);
+        CHECK(states.size() == 2);
+        CHECK(stateOf(states, "depth_raw", true) == now + sep + hdr);
+        CHECK_FALSE(stateOf(states, "depth_raw", true).contains(QString::fromUtf8("совпадает")));
+        CHECK(toneOf(states, "depth_raw", true) == "warn");
+        CHECK(stateOf(states, "depth_dlss", true) == now + QString::fromUtf8(" · совпадает"));
+        CHECK(toneOf(states, "depth_dlss", true) == "ok");
     }
 
     // wide gamut: the same versions said without «HDR»

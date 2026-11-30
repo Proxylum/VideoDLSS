@@ -1085,6 +1085,7 @@ void AppModel::refreshPlan() {
     colourStopSaidKind_ = ColourStop::None;
     colourLabel_.clear();  // TASK-0083: likewise
     guideLabel_.clear();
+    labelsHash_.clear();
     planTimer_.stop();
     plan_ = ProcessPlan{};
     planNoForce_.reset();
@@ -1164,7 +1165,9 @@ void AppModel::refreshPlan() {
             const ColorPlan cp = ResolveColor(probe.Info());
             colourStop_ = cp.process;
             colourStopAll_ = cp.all;
-            // TASK-0083 (TC-3): the labels its stages write now (only with a token) - whatever the plan below says
+            // TASK-0083 (TC-3): the labels its stages write now (only with a token) - whatever the plan below says -, and the hash of the
+            // file they read (review r2; planOptions below takes it from the project's cache): a plan that fails after this keeps both
+            labelsHash_ = project_.SourceHash();
             colourLabel_ = StageSourceFormat(probe.Info(), cp.ColourToken());
             guideLabel_ = StageSourceFormat(probe.Info(), cp.GuideToken());
         }
