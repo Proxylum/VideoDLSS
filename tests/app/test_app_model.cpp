@@ -12001,6 +12001,43 @@ std::map<std::pair<QString, bool>, QLabel*> VersionStates(ProjectPanel& panel) {
     }
     return out;
 }
+// A pass of `kind` (two frames) in `dir` whose manifest records the source label `label`
+void WriteLabelledPass(const std::filesystem::path& dir, PassKind kind, const char* label) {
+    {
+        PassWriter w(dir, Manifest::ForPass(kind, 64, 48, FileFormat::Exr));
+        for (int f = 0; f < 2; ++f) w.WriteFrame(f, MakePassImage(kind, 64, 48));
+        w.Finish();
+    }
+    Manifest m = Manifest::Load(dir);
+    m.sourceFormat = label;
+    m.Save(dir);
+}
+// A project of the clip `name`.mkv in `d` (its colour tags `tags`) over the same passes in `name`_passes - versions of each stage's
+// passes made from several readings of the source's colour, an unlabelled one, a folder of the user's -, every stage off, opened in
+// `model` with its plan built
+void OpenVersionsProject(AppModel& model, const std::filesystem::path& d, const std::string& name, RawTags tags) {
+    const auto root = d / (name + "_passes");
+    WriteLabelledPass(root / "color_sr", PassKind::ColorSr, "yuv420p10+c.pq.sdr1");
+    REQUIRE(RetirePassVersion(root, "color_sr"));
+    WriteLabelledPass(root / "color_sr", PassKind::ColorSr, "yuv420p10");  // current: `process` before TC-2
+    WriteLabelledPass(root / "color_nr", PassKind::ColorNr, "yuv420p10");
+    REQUIRE(RetirePassVersion(root, "color_nr"));
+    WriteLabelledPass(root / "color_nr", PassKind::ColorNr, "yuv420p10+c.pq.sdr1");
+    WriteLabelledPass(root / "depth_dlss", PassKind::DepthDlss, "yuv420p10+g.pq.sdr1");
+    REQUIRE(RetirePassVersion(root, "depth_dlss"));
+    WriteLabelledPass(root / "depth_dlss", PassKind::DepthDlss, "yuv420p10+c.pq.sdr1");  // a guide with the colour stages' token
+    WriteLabelledPass(root / "mv_dlss", PassKind::MvDlss, "yuv420p10");
+    WriteLabelledPass(root / "color_fg", PassKind::ColorFg, "");
+    WriteLabelledPass(root / "my_pass", PassKind::ColorSr, "yuv420p10");  // a folder of the user's: no stage
+    Project p = Project::Create(PqClip(d, (name + ".mkv").c_str(), tags), root);
+    for (auto& st : p.stages) st.enabled = false;
+    p.resultVideo = d / (name + "_result.mkv");
+    p.codec = "ffv1";
+    p.Save(d / (name + ".dlssvid.json"));
+    model.openProject(Q(d / (name + ".dlssvid.json")));
+    model.refreshPlan();
+    REQUIRE(model.planError().isEmpty());
+}
 }  // namespace
 
 // TASK-0083 (A8): «Что получится» names the result's colour off the SDR path - SDR BT.709 from HDR, the codes under the source's tags, the
@@ -12191,39 +12228,6 @@ TEST_CASE("The versions panel marks passes made before HDR was read", "[app][hdr
     // a project of each source over the same passes, every stage off
     App();
     const auto d = Dir("versions_colour");
-    auto pass = [](const std::filesystem::path& dir, PassKind kind, const char* label) {
-        {
-            PassWriter w(dir, Manifest::ForPass(kind, 64, 48, FileFormat::Exr));
-            for (int f = 0; f < 2; ++f) w.WriteFrame(f, MakePassImage(kind, 64, 48));
-            w.Finish();
-        }
-        Manifest m = Manifest::Load(dir);
-        m.sourceFormat = label;
-        m.Save(dir);
-    };
-    auto open = [&](AppModel& model, const std::string& name, RawTags tags) {
-        const auto root = d / (name + "_passes");
-        pass(root / "color_sr", PassKind::ColorSr, "yuv420p10+c.pq.sdr1");
-        REQUIRE(RetirePassVersion(root, "color_sr"));
-        pass(root / "color_sr", PassKind::ColorSr, "yuv420p10");  // current: `process` before TC-2
-        pass(root / "color_nr", PassKind::ColorNr, "yuv420p10");
-        REQUIRE(RetirePassVersion(root, "color_nr"));
-        pass(root / "color_nr", PassKind::ColorNr, "yuv420p10+c.pq.sdr1");
-        pass(root / "depth_dlss", PassKind::DepthDlss, "yuv420p10+g.pq.sdr1");
-        REQUIRE(RetirePassVersion(root, "depth_dlss"));
-        pass(root / "depth_dlss", PassKind::DepthDlss, "yuv420p10+c.pq.sdr1");  // a guide with the colour stages' token
-        pass(root / "mv_dlss", PassKind::MvDlss, "yuv420p10");
-        pass(root / "color_fg", PassKind::ColorFg, "");
-        pass(root / "my_pass", PassKind::ColorSr, "yuv420p10");  // a folder of the user's: no stage
-        Project p = Project::Create(PqClip(d, (name + ".mkv").c_str(), tags), root);
-        for (auto& st : p.stages) st.enabled = false;
-        p.resultVideo = d / (name + "_result.mkv");
-        p.codec = "ffv1";
-        p.Save(d / (name + ".dlssvid.json"));
-        model.openProject(Q(d / (name + ".dlssvid.json")));
-        model.refreshPlan();
-        REQUIRE(model.planError().isEmpty());
-    };
     auto stateOf = [](const std::map<std::pair<QString, bool>, QLabel*>& states, const char* pass, bool current) {
         const auto it = states.find({HumanSourceName(pass), current});
         return it == states.end() ? QString("(no row)") : it->second->text();
@@ -12237,7 +12241,7 @@ TEST_CASE("The versions panel marks passes made before HDR was read", "[app][hdr
 
     // PQ: the labels of the two roles, a mark for each version made otherwise
     AppModel pq(true);
-    open(pq, "pq", RawTags{9, 9, 16, 1, 0});
+    OpenVersionsProject(pq, d, "pq", RawTags{9, 9, 16, 1, 0});
     CHECK(pq.colourLabel() == "yuv420p10+c.pq.sdr1");
     CHECK(pq.guideLabel() == "yuv420p10+g.pq.sdr1");
     {
@@ -12260,43 +12264,22 @@ TEST_CASE("The versions panel marks passes made before HDR was read", "[app][hdr
         CHECK(stateOf(states, "my_pass", true) == now);
         CHECK(toneOf(states, "my_pass", true) == "muted");
     }
-    // upscale on: its current version is replaced, and the mark stays - the longest state fits the panel at its least width (900 px)
+    // upscale on: its current version is replaced, and the mark stays - the longest state; a marked state wraps by words, the others
+    // keep one line (that it fits the panel at its least width, 900 px, is measured with the system's fonts: the next TEST_CASE)
     pq.setStageEnabled("upscale", true);
     pq.setStageParams("upscale", {{"backend", "bicubic"}});
     pq.refreshPlan();
     REQUIRE(pq.planError().isEmpty());
     {
         ProjectPanel panel(pq, queue);
-        panel.setAttribute(Qt::WA_DontShowOnScreen);
-        panel.resize(900, 700);
-        panel.show();
         panel.refresh();
-        QApplication::processEvents();
-        QApplication::processEvents();  // the wrapped rows get their height for the width on the layout's second pass
         const auto states = VersionStates(panel);
         CHECK(stateOf(states, "color_sr", true) == now + QString::fromUtf8(" · будет заменена") + sep + hdr);
         CHECK(toneOf(states, "color_sr", true) == "warn");
-        // R11: the versions card needs no more than what the panel shows of its content - its least width (a marked state on one line
-        // made it 998 px) from its place in the content up to the content's right margin within the viewport (review r2 of TC-3: not the
-        // card's right edge - the content takes the width of its widest card, under the app's theme an NR stage card's 918 px, which the
-        // versions card then fills; nor its least width against its own width - the scroll area widens its content to that) - a marked
-        // state wraps within its cell and is shown whole, the others keep one line
-        REQUIRE_FALSE(states.empty());
-        QWidget* card = states.begin()->second->parentWidget()->parentWidget();
-        REQUIRE(card);
-        QScrollArea* area = nullptr;
-        for (QWidget* w = card; w && !area; w = w->parentWidget()) area = qobject_cast<QScrollArea*>(w);
-        REQUIRE(area);
-        REQUIRE(area->widget());
-        REQUIRE(area->widget()->layout());
-        const int from = card->mapTo(area->widget(), QPoint(0, 0)).x(), margin = area->widget()->layout()->contentsMargins().right();
-        CHECK(from + card->minimumSizeHint().width() + margin <= area->viewport()->width());
+        CHECK(states.size() == 9);
         for (const auto& [key, label] : states) {
             const bool marked = label->text().contains(QString::fromUtf8("сделан")) || label->text().contains(QString::fromUtf8("метки"));
             CHECK(label->wordWrap() == marked);
-            CHECK(label->mapTo(card, QPoint(label->width(), 0)).x() <= card->width());
-            CHECK(label->width() >= label->minimumSizeHint().width());
-            CHECK(label->height() >= (marked ? label->heightForWidth(label->width()) : label->sizeHint().height()));
         }
     }
     // the same model on a project of those passes whose video is missing: no probe, no labels (nor their hash) - the versions are listed
@@ -12444,7 +12427,7 @@ TEST_CASE("The versions panel marks passes made before HDR was read", "[app][hdr
             hash = model.plan().sourceHash;
         }
         auto signed_ = [&](const char* label, const std::string& fingerprint) {
-            pass(root / "color_sr", PassKind::ColorSr, label);
+            WriteLabelledPass(root / "color_sr", PassKind::ColorSr, label);
             Manifest m = Manifest::Load(root / "color_sr");
             m.fingerprint = fingerprint;
             m.sourceHash = hash;
@@ -12503,7 +12486,7 @@ TEST_CASE("The versions panel marks passes made before HDR was read", "[app][hdr
             hash = model.plan().sourceHash;
         }
         auto signed_ = [&](const char* name, PassKind kind, const char* label, const std::string& fingerprint) {
-            pass(root / name, kind, label);
+            WriteLabelledPass(root / name, kind, label);
             Manifest m = Manifest::Load(root / name);
             m.fingerprint = fingerprint;
             m.sourceHash = hash;
@@ -12533,7 +12516,7 @@ TEST_CASE("The versions panel marks passes made before HDR was read", "[app][hdr
 
     // wide gamut: the same versions said without «HDR»
     AppModel wide(true);
-    open(wide, "wide", RawTags{9, 9, 2, 1, 0});
+    OpenVersionsProject(wide, d, "wide", RawTags{9, 9, 2, 1, 0});
     CHECK(wide.colourLabel() == "yuv420p10+c.2020");
     CHECK(wide.guideLabel() == "yuv420p10+g.2020");
     {
@@ -12553,7 +12536,7 @@ TEST_CASE("The versions panel marks passes made before HDR was read", "[app][hdr
     for (const auto& [name, tags] : {std::pair<std::string, RawTags>{"sdr", RawTags{1, 1, 1, 1, 0}}, {"p3", RawTags{9, 12, 16, 1, 0}}}) {
         INFO(name);
         AppModel model(true);
-        open(model, name, tags);
+        OpenVersionsProject(model, d, name, tags);
         CHECK(model.colourLabel().empty());
         CHECK(model.guideLabel().empty());
         ProjectPanel panel(model, queue);
@@ -12565,6 +12548,60 @@ TEST_CASE("The versions panel marks passes made before HDR was read", "[app][hdr
             CHECK_FALSE(label->text().contains(QString::fromUtf8("метки")));
             CHECK_FALSE(label->wordWrap());  // the grid as before TC-3
         }
+    }
+}
+
+// TASK-0083 (A9, R11): the versions card fits the project panel at its least width (900 px) under the app's theme with its longest state -
+// A9's PQ project with upscale on, «текущая · будет заменена · сделан до учёта цвета HDR-источника»: its least width (a marked state on
+// one line made it 998 px) from its place in the content up to the content's right margin is within the viewport (review r2 of TC-3: not
+// the card's right edge - the content takes the width of its widest card, which the versions card then fills; nor its least width against
+// its own width - the scroll area widens its content to that); a marked state wraps within its cell and is shown whole, the others keep
+// one line. Measured with the system's fonts: ctest runs it as app.real_fonts on the windows platform (tests/CMakeLists.txt) - on the
+// offscreen one every glyph is a box as wide as the font's pixel size (the card asked for 1096 px of 886). Its only tag is the hidden one.
+TEST_CASE("The versions panel's marked states fit 900 px with the system's fonts", "[.real-fonts]") {
+    App();
+    INFO("platform " << QGuiApplication::platformName().toStdString() << ": the widths of text need a font database (QT_QPA_PLATFORM=windows)");
+    REQUIRE_FALSE(QFontInfo(QApplication::font()).family().isEmpty());
+    ApplyTheme(App());  // the app's look, whichever [.real-fonts] case runs first in the process
+    const auto d = Dir("versions_fit");
+    AppModel pq(true);
+    OpenVersionsProject(pq, d, "pq", RawTags{9, 9, 16, 1, 0});
+    pq.setStageEnabled("upscale", true);
+    pq.setStageParams("upscale", {{"backend", "bicubic"}});
+    pq.refreshPlan();
+    REQUIRE(pq.planError().isEmpty());
+    TaskQueue queue;
+    // laid out off screen as a child of a hidden window: it takes the size it is given (as the stage cards' fit below)
+    QWidget host;
+    host.setAttribute(Qt::WA_DontShowOnScreen);
+    auto& panel = *new ProjectPanel(pq, queue, &host);
+    panel.setGeometry(0, 0, 900, 700);
+    host.show();
+    panel.refresh();
+    for (int i = 0; i < 8; ++i) QApplication::processEvents();  // the wrapped rows get their height for the width on later passes
+    REQUIRE(panel.size() == QSize(900, 700));
+    const auto states = VersionStates(panel);
+    REQUIRE(states.size() == 9);
+    const auto longest = states.find({HumanSourceName("color_sr"), true});
+    REQUIRE(longest != states.end());
+    CHECK(longest->second->text() == QString::fromUtf8("текущая · будет заменена · сделан до учёта цвета HDR-источника"));
+    QWidget* card = longest->second->parentWidget()->parentWidget();
+    REQUIRE(card);
+    QScrollArea* area = nullptr;
+    for (QWidget* w = card; w && !area; w = w->parentWidget()) area = qobject_cast<QScrollArea*>(w);
+    REQUIRE(area);
+    REQUIRE(area->widget());
+    REQUIRE(area->widget()->layout());
+    const int from = card->mapTo(area->widget(), QPoint(0, 0)).x(), margin = area->widget()->layout()->contentsMargins().right();
+    INFO("the versions card at x " << from << ": least width " << card->minimumSizeHint().width() << ", viewport " << area->viewport()->width());
+    CHECK(from + card->minimumSizeHint().width() + margin <= area->viewport()->width());
+    for (const auto& [key, label] : states) {
+        INFO("«" << label->text().toStdString() << "» " << label->width() << " x " << label->height());
+        const bool marked = label->text().contains(QString::fromUtf8("сделан")) || label->text().contains(QString::fromUtf8("метки"));
+        CHECK(label->wordWrap() == marked);
+        CHECK(label->mapTo(card, QPoint(label->width(), 0)).x() <= card->width());
+        CHECK(label->width() >= label->minimumSizeHint().width());
+        CHECK(label->height() >= (marked ? label->heightForWidth(label->width()) : label->sizeHint().height()));
     }
 }
 
