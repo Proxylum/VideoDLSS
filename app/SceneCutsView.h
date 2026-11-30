@@ -3,13 +3,13 @@
 #include <QWidget>
 #include <cstdint>
 
-class QHBoxLayout;
 class QLabel;
 class QToolButton;
 
 namespace dlssvid {
 
 class AppModel;
+class FlowLayout;
 
 // The list of the card «Склейки» (PR-13, spec §2d): how many cuts the plan works with, up to eight chips with their time (a click
 // shows the cut frame, Alt+click the frame before it, the rest in «ещё N…»), the highest scores just below the threshold - to find a
@@ -29,9 +29,9 @@ private:
     AppModel& model_;
     QLabel* summary_;
     QWidget* chips_;
-    QHBoxLayout* chipRow_;
+    FlowLayout* chipRow_;
     QWidget* near_;
-    QHBoxLayout* nearRow_;
+    FlowLayout* nearRow_;
     QLabel* change_;
 };
 

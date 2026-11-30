@@ -10,6 +10,7 @@ qt_add_library(dlssvid_app STATIC
   PresetStore.h PresetStore.cpp
   PresetDialogs.h PresetDialogs.cpp
   PresetMenu.h PresetMenu.cpp
+  FlowLayout.h FlowLayout.cpp
   StageCard.h StageCard.cpp
   PreviewRunner.h PreviewRunner.cpp
   NrPreviewBar.h NrPreviewBar.cpp

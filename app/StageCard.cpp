@@ -25,6 +25,7 @@
 #include "ColourText.h"
 #include "ControlMaskRow.h"
 #include "DecodeText.h"
+#include "FlowLayout.h"
 #include "ParamText.h"
 #include "PresetMenu.h"
 #include "Theme.h"
@@ -95,6 +96,23 @@ int ToneIndex(const QString& tone) {
     return 3;
 }
 
+// The subtitle under the stage's title (TASK-0085): wrapped, so that at the panel's least width the head column gives way down to
+// the longest word (on one line «Склейки»'s subtitle alone made its card 873 px of the 866 the 900 px panel has for it), but asking
+// for its text on one line up to the mockup's head column (190 px) - QLabel's own hint breaks a wrapped text of 120-240 px in two
+// even where the card has room («guide для DLSS, NR и FG»)
+class SubtitleLabel : public QLabel {
+public:
+    using QLabel::QLabel;
+    QSize sizeHint() const override {
+        constexpr int kHeadColumn = 190;
+        ensurePolished();  // the theme's font size of the role
+        const QMargins m = contentsMargins();
+        const int line = fontMetrics().horizontalAdvance(text()) + m.left() + m.right() + 2 * margin() + 1;  // + 1: a fractional advance
+        const int w = std::max(minimumSizeHint().width(), std::min(line, kHeadColumn));
+        return {w, heightForWidth(w)};
+    }
+};
+
 }  // namespace
 
 StageCard::StageCard(AppModel& model, const std::string& stage, QWidget* parent) : QFrame(parent), model_(model), stage_(stage), schema_(FindStageSchema(stage)) {
@@ -110,8 +128,9 @@ StageCard::StageCard(AppModel& model, const std::string& stage, QWidget* parent)
     enabled_->setToolTip(tr("Стадия участвует в обработке"));
     title_ = new QLabel(schema_ ? QString::fromStdString(schema_->title) : QString::fromStdString(stage), this);
     SetRole(title_, "title");
-    subtitle_ = new QLabel(schema_ ? QString::fromStdString(schema_->subtitle) : QString(), this);
+    subtitle_ = new SubtitleLabel(schema_ ? QString::fromStdString(schema_->subtitle) : QString(), this);
     SetRole(subtitle_, "hint");
+    subtitle_->setWordWrap(true);
     auto* head = new QVBoxLayout();
     head->setSpacing(2);
     head->addWidget(title_);
@@ -119,9 +138,11 @@ StageCard::StageCard(AppModel& model, const std::string& stage, QWidget* parent)
     // PR-9: «Пресет ▾» (the cards with presets) and «Сбросить» under the title, before the form in the Tab order
     dialogs_ = PresetDialogs::Default();
     const QString name = schema_ ? QString::fromStdString(schema_->title) : QString::fromStdString(stage);
-    auto* tools = new QHBoxLayout();
+    // TASK-0085: one line where the card has the room, else «Сбросить» under «Пресет ▾» - side by side they gave the NR card a head
+    // column of 163 px, the card 918 px of the 866 the 900 px panel has for it
+    auto* tools = new FlowLayout(nullptr, 6, 4);
     tools->setContentsMargins(0, 4, 0, 0);
-    tools->setSpacing(6);
+    tools->setOneLineHint(true);
     if (schema_ && schema_->cardPresets) {
         presets_ = new PresetButton(tr("Пресет"), this);
         SetRole(presets_, "small");
@@ -145,10 +166,12 @@ StageCard::StageCard(AppModel& model, const std::string& stage, QWidget* parent)
     resetCard_->setSizePolicy(keep);
     connect(resetCard_, &QPushButton::clicked, this, [this] { resetCard(); });
     tools->addWidget(resetCard_);
-    tools->addStretch(1);
     head->addLayout(tools);
+    // at the top by the stretch, not by Qt::AlignTop: an aligned layout gets the height of its size hint (the subtitle and the tools
+    // on one line), which its height for the width may lower but not raise - wrapped, the subtitle ran under «Пресет ▾» (TASK-0085)
+    head->addStretch(1);
     grid->addWidget(enabled_, 0, 0, Qt::AlignTop);
-    grid->addLayout(head, 0, 1, Qt::AlignTop);
+    grid->addLayout(head, 0, 1);
 
     form_ = new QWidget(this);
     auto* column = new QVBoxLayout(form_);

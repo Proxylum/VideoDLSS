@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "AppModel.h"
+#include "FlowLayout.h"
 #include "PresetMenu.h"
 #include "PreviewRunner.h"
 #include "SourceNames.h"
@@ -41,8 +42,10 @@ NrPreviewBar::NrPreviewBar(AppModel& model, PreviewRunner& runner, QWidget* pare
     auto* header = new QLabel(tr("Превью"), this);  // as the form's groups
     SetRole(header, "group");
     column->addWidget(header);
-    auto* row1 = new QHBoxLayout;
-    row1->setSpacing(6);
+    // TASK-0085: both rows of buttons wrap within the card's form, never wider than their widest button - on one line a shown preview
+    // with the cursor outside it asked for 448 px, and «Отменить» with «Посчитать этапы до улучшения · …» beside them for more than the
+    // form has at the panel's 900 px
+    auto* row1 = new FlowLayout(nullptr, 6, 4);
     frame_ = new SplitButton(this);
     SetRole(frame_, "split");
     frame_->setText(tr("Превью кадра"));
@@ -71,7 +74,6 @@ NrPreviewBar::NrPreviewBar(AppModel& model, PreviewRunner& runner, QWidget* pare
     ClaimButtonKeys(auto_);
     auto_->setToolTip(tr("Через 0,6 с после изменения настройки (ползунок — после отпускания) последнее превью кадра считается заново. "
                          "Модель каждый раз создаётся заново: ≈ 2 с"));
-    row1->addStretch(1);
     column->addLayout(row1);
     column->addWidget(auto_);
 
@@ -80,24 +82,28 @@ NrPreviewBar::NrPreviewBar(AppModel& model, PreviewRunner& runner, QWidget* pare
     SetRole(status_, "hint");
     column->addWidget(status_);
 
-    auto* row2 = new QHBoxLayout;
-    row2->setSpacing(6);
+    auto* row2 = new FlowLayout(nullptr, 6, 4);  // the buttons by the situation; «До:» stays with its list
     cancel_ = Small(tr("Отменить"), this);
     prepare_ = Small(tr("Посчитать этапы до улучшения"), this);
-    beforeLabel_ = new QLabel(tr("До:"), this);
+    beforePair_ = new QWidget(this);
+    auto* pair = new QHBoxLayout(beforePair_);
+    pair->setContentsMargins(0, 0, 0, 0);
+    pair->setSpacing(6);
+    beforeLabel_ = new QLabel(tr("До:"), beforePair_);
     SetRole(beforeLabel_, "hint");
-    before_ = new QComboBox(this);
+    before_ = new QComboBox(beforePair_);
     before_->addItem(tr("Текущее улучшение"), "nr");
     before_->addItem(tr("Апскейл"), "sr");
     before_->setToolTip(tr("Что показать на стороне «до» шторки"));
+    pair->addWidget(beforeLabel_);
+    pair->addWidget(before_);
     save_ = Small(tr("Сохранить кадр…"), this);
     save_->setToolTip(tr("Сохранить кадр превью под курсором в PNG 16 бит или EXR"));
     hide_ = Small(tr("Убрать"), this);
     hide_->setToolTip(tr("Убрать превью из вьюпорта; посчитанное остаётся в кэше и покажется сразу"));
     toPreview_ = Small(tr("К превью"), this);
     toPreview_->setToolTip(tr("Перейти к первому кадру превью"));
-    for (QWidget* w : std::initializer_list<QWidget*>{cancel_, prepare_, beforeLabel_, before_, save_, hide_, toPreview_}) row2->addWidget(w);
-    row2->addStretch(1);
+    for (QWidget* w : std::initializer_list<QWidget*>{cancel_, prepare_, beforePair_, save_, hide_, toPreview_}) row2->addWidget(w);
     column->addLayout(row2);
 
     connect(frame_, &QToolButton::clicked, this, [this] { runner_.start({PreviewRunner::Kind::Frame, 0}); });
@@ -214,6 +220,7 @@ void NrPreviewBar::refresh() {
     const bool has = shown.has_value();
     beforeLabel_->setVisible(has);
     before_->setVisible(has);
+    beforePair_->setVisible(has);  // hidden, it takes no place in the row (and no gap)
     {
         const QSignalBlocker b(before_);
         // NR's input: the upscale's color_sr, or the source with the upscale switched off (TASK-0074, AppModel::nrPreviewBefore)

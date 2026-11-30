@@ -83,6 +83,7 @@
 #include "ResultBar.h"
 #include "SceneCutsView.h"
 #include "StageAvailability.h"
+#include "stages/ParamSchema.h"
 #include "stages/nr/NrStage.h"
 #include "StageCard.h"
 #include "StartPage.h"
@@ -11893,4 +11894,149 @@ TEST_CASE("Passthrough notes follow the project's encoder: hevc_nvenc gives no 8
     full.setEncode("prores_ks", {});
     full.refreshPlan();
     CHECK(full.planNotes().contains(QString::fromUtf8("Полный диапазон: результат его не хранит — плееры и декодеры прочтут ограниченный")));
+}
+
+// TASK-0085: under the app's theme the stage cards fit the project panel at its least width (900 px). Before, the NR card asked for
+// 918 px of the 866 its viewport leaves a card (its head's «Пресет ▾» and «Сбросить» side by side), «Глубина» 884 and «Склейки» 873
+// (their subtitles on one line), «Склейки» with eight chips of cuts 1462 px and with five near ones 1374: the content went wider than
+// the scroll area's viewport and the panel scrolled sideways. Each card's least width with the content's margins fits the viewport -
+// with the vertical scroll bar and without, «Ещё настройки» open, the engineer mode, a shown NR preview with the cursor outside it,
+// the chips of cuts and of near ones; the head's subtitle and buttons wrap without running into each other, and keep one line where
+// the panel is wide; the NR preview's rows are never wider than their widest control.
+TEST_CASE("ProjectPanel at 900 px under the theme: every stage card fits the viewport, nothing scrolls sideways", "[app][panel][theme][regression]") {
+    App();
+    ApplyTheme(App());
+    const auto d = Dir("panel_fit");
+    // a cut every two frames: «dlssvid scenes» (FFV1 decodes on the CPU) lists 11 - eight chips and «ещё 3…»
+    ClipSpec spec;
+    spec.frames = 24;
+    spec.width = 48;
+    spec.height = 32;
+    const auto clip = WriteClipWith(d / "clip.mkv", spec, [&](int64_t i) {
+        CpuFrame f = SyntheticFrame(i, spec.width, spec.height);
+        uint8_t* y = f.Plane(0);
+        for (uint32_t r = 0; r < spec.height; ++r)
+            for (uint32_t c = 0; c < spec.width; ++c) y[r * spec.width + c] = static_cast<uint8_t>((i / 2) % 2 == 0 ? 40 + c : 220 - c);
+        return f;
+    });
+    std::string out;
+    REQUIRE(Subprocess::Run({DLSSVID_CLI_PATH, "scenes", "-i", clip.string(), "-o", (d / "passes").string()}, &out) == 0);
+    Project::Create(clip, d / "passes").Save(d / "proj.dlssvid.json");
+    auto more = [](bool open) {  // «Ещё настройки» of every card, read when a card is made
+        for (const std::string& s : PipelineStageNames()) QSettings().setValue(QString("card/%1/more").arg(QString::fromStdString(s)), open);
+    };
+    more(false);
+    AppModel model(true);
+    model.openProject(Q(d / "proj.dlssvid.json"));
+    REQUIRE(model.planError().isEmpty());
+    model.setStageParam("nr", "intensity", 1.4);  // «Сбросить» beside «Пресет ▾»
+    model.refreshPlan();
+    TaskQueue queue;
+    PreviewRunner runner(model, queue);
+    const QString reset = QString::fromUtf8("Сбросить"), preset = QString::fromUtf8("Пресет");
+    // the panel as the main window has it (with the NR preview's row), laid out off screen
+    auto fit = [&](const char* state, int width, int height, const std::function<void(ProjectPanel&)>& also = {}) {
+        INFO(state << ", the panel " << width << " x " << height);
+        ProjectPanel panel(model, queue);
+        panel.setPreviewRunner(&runner);
+        panel.setAttribute(Qt::WA_DontShowOnScreen);
+        panel.resize(width, height);
+        panel.show();
+        panel.refresh();
+        QApplication::processEvents();
+        QApplication::processEvents();  // the wrapped rows get their height for the width on the layout's second pass
+        auto* area = panel.findChild<QScrollArea*>();
+        REQUIRE(area);
+        REQUIRE(area->widget());
+        REQUIRE(area->widget()->layout());
+        const QMargins m = area->widget()->layout()->contentsMargins();
+        const int viewport = area->viewport()->width();
+        const bool wide = width > 900;
+        const auto cards = panel.findChildren<StageCard*>();
+        CHECK(cards.size() == static_cast<qsizetype>(PipelineStageNames().size()));
+        for (StageCard* card : cards) {
+            INFO("card " << card->stage() << ": least width " << card->minimumSizeHint().width() << " of " << viewport - m.left() - m.right());
+            CHECK(m.left() + card->minimumSizeHint().width() + m.right() <= viewport);
+            // the head: the subtitle whole under the title, the buttons under it, side by side or one under the other
+            const StageSchema* schema = FindStageSchema(card->stage());
+            REQUIRE(schema);
+            QLabel *title = nullptr, *subtitle = nullptr;
+            for (QLabel* l : card->findChildren<QLabel*>()) {
+                if (l->text() == QString::fromStdString(schema->title)) title = l;
+                if (l->text() == QString::fromStdString(schema->subtitle)) subtitle = l;
+            }
+            REQUIRE(title);
+            REQUIRE(subtitle);
+            auto* grid = qobject_cast<QGridLayout*>(card->layout());
+            REQUIRE(grid);
+            REQUIRE(grid->itemAtPosition(0, 1));
+            const QRect head = grid->itemAtPosition(0, 1)->geometry();  // the head's column, beside the switch and before the form
+            CHECK(head.contains(subtitle->geometry()));
+            CHECK(subtitle->y() >= title->geometry().bottom());
+            CHECK(subtitle->height() >= subtitle->heightForWidth(subtitle->width()));  // all its lines, not cut at one
+            QList<QPushButton*> tools;
+            for (QPushButton* b : card->findChildren<QPushButton*>(Qt::FindDirectChildrenOnly))
+                if (b->isVisible() && (b->text() == reset || b->text() == preset)) tools << b;
+            if (card->stage() == "nr") CHECK(tools.size() == 2);
+            for (QPushButton* b : tools) {
+                CHECK(head.contains(b->geometry()));
+                CHECK(b->y() >= subtitle->geometry().bottom());
+            }
+            if (tools.size() == 2) {
+                CHECK_FALSE(tools[0]->geometry().intersects(tools[1]->geometry()));
+                if (wide) CHECK(tools[0]->y() == tools[1]->y());  // one line where the panel has the room
+            }
+            // a subtitle of up to the head column of the mockup (190 px) keeps one line there: «guide для DLSS, NR и FG»
+            if (wide && subtitle->fontMetrics().horizontalAdvance(subtitle->text()) < 180) CHECK(subtitle->height() < 2 * subtitle->fontMetrics().lineSpacing());
+        }
+        CHECK(area->widget()->minimumSizeHint().width() <= viewport);  // nor does anything else widen the content
+        CHECK(area->horizontalScrollBar()->maximum() == 0);
+        if (also) also(panel);
+    };
+    auto visibleChips = [](ProjectPanel& panel) {  // how many, each within its row
+        int n = 0;
+        if (auto* view = panel.findChild<SceneCutsView*>())
+            for (QToolButton* chip : view->findChildren<QToolButton*>())
+                if (chip->isVisible()) {
+                    ++n;
+                    CHECK(chip->parentWidget()->rect().contains(chip->geometry()));
+                }
+        return n;
+    };
+    fit("the vertical scroll bar shown", 900, 700, [&](ProjectPanel& panel) {
+        CHECK(panel.findChild<QScrollArea*>()->verticalScrollBar()->isVisible());
+        CHECK(visibleChips(panel) == 9);  // eight cuts and «ещё 3…»
+    });
+    fit("no vertical scroll bar", 900, 4000, [](ProjectPanel& panel) { CHECK_FALSE(panel.findChild<QScrollArea*>()->verticalScrollBar()->isVisible()); });
+    fit("a wide panel", 1300, 700);
+    more(true);
+    model.setEngineerMode(true);
+    fit("«Ещё настройки» open, the engineer mode", 900, 700);
+    more(false);
+    model.setEngineerMode(false);
+    // a shown NR preview of frame 0 with the cursor on frame 10: «До:» with its list, «Сохранить кадр…», «Убрать», «К превью»
+    AppModel::NrPreviewShown shown;
+    shown.dir = d / "passes" / ".preview" / "nr" / "fake";
+    shown.root = d / "passes";
+    shown.key = "fake";
+    model.showNrPreview(shown, false);
+    model.seekToSourceFrame(10);
+    fit("a shown NR preview, the cursor outside it", 900, 700, [](ProjectPanel& panel) {
+        auto* bar = panel.findChild<NrPreviewBar*>();
+        REQUIRE(bar);
+        REQUIRE_FALSE(bar->toPreviewButton()->isHidden());
+        REQUIRE(bar->beforeBox()->isVisible());
+        int widest = 0;  // its controls wrap: the row is no wider than the widest of them, each within it
+        for (QWidget* w : bar->findChildren<QWidget*>(Qt::FindDirectChildrenOnly))
+            if (w->isVisible()) {
+                widest = std::max(widest, w->minimumSizeHint().width());
+                CHECK(bar->rect().contains(w->geometry()));
+            }
+        CHECK(bar->minimumSizeHint().width() <= widest);
+    });
+    model.clearNrPreview();
+    // the threshold over the cuts' scores: no cuts, five near ones
+    model.setStageParam("scenes", "threshold", 0.9);
+    model.refreshPlan();
+    fit("five near cuts", 900, 700, [&](ProjectPanel& panel) { CHECK(visibleChips(panel) == 5); });
 }
