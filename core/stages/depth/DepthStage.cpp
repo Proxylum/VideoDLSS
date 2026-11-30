@@ -9,6 +9,7 @@
 #include "gpu/D3D12Device.h"
 #include "gpu/GpuFrameCache.h"
 #include "io/VideoDecoder.h"
+#include "pipeline/PassDebris.h"
 #include "pipeline/Pipeline.h"
 #include "stages/StageColour.h"
 #include "stages/depth/DepthPreprocess.h"
@@ -326,7 +327,7 @@ DepthRunResult RunDepth(VideoDecoder& decoder, D3D12Device& device, DepthStageOp
     std::vector<std::filesystem::path> dirs;  // the folders the run writes (DepthStage::RawDir / DlssDir)
     if (!options.outputDir.empty()) dirs.push_back(options.outputDir / "depth_raw");
     if (!options.outputDir.empty() && options.writeDlss) dirs.push_back(options.outputDir / "depth_dlss");
-    return WithoutClassChangeDebris("depth", dirs, [&] { return RunDepthWriting(decoder, device, std::move(options), maxFrames, progress); });
+    return WithoutRunDebris("depth", dirs, [&] { return RunDepthWriting(decoder, device, std::move(options), maxFrames, progress); });
 }
 
 }  // namespace dlssvid

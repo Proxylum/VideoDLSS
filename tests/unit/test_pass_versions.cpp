@@ -7,10 +7,13 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <optional>
+#include <stdexcept>
 #include <utility>
 #include <nlohmann/json.hpp>
 
+#include "convert/ColorPlan.h"
 #include "passes/Manifest.h"
 #include "pipeline/PassDebris.h"
 #include "pipeline/PassVersions.h"
@@ -336,4 +339,106 @@ TEST_CASE("PassDebris: a class change counts what its run changed only, fg's rul
     REQUIRE(bytes);
     CHECK(*bytes > 0);
     CHECK_FALSE(std::filesystem::exists(root / "color_sr"));
+    // TASK-0083: a frame held open (an antivirus, the indexer) stops the removal - the manifest goes first, so what is left is no pass
+    MakePass(root, "color_nr", "", "2026-11-29T10:00:00Z", 2);
+    {
+        std::ifstream held(root / "color_nr" / Manifest::Load(root / "color_nr").FrameFileName(0), std::ios::binary);  // no delete sharing
+        REQUIRE(held);
+        CHECK_FALSE(RemoveRunDebris(root / "color_nr", "nr"));
+        CHECK_FALSE(Manifest::Exists(root / "color_nr"));
+    }
+    CHECK(RemoveRunDebris(root / "color_nr", "nr"));
+    CHECK_FALSE(std::filesystem::exists(root / "color_nr"));
+}
+
+// TASK-0083: a stage's run that fails in any way - a frame of another size mid-stream, a backend's error, a frame of another colour class -
+// removes what it changed of its folders (ChangedByRun: a folder it made, frames it rewrote in place of a signed pass) through
+// WithoutRunDebris, and the exception goes on as it was; a folder it did not touch stays, signed or not, and a run that returns keeps
+// what it wrote. Before, only a ColourClassChanged removed anything: the manifest a PassWriter wrote while unwinding stayed - an unsigned
+// pass cut at the failure that `process` adopted whole in MKV.
+TEST_CASE("WithoutRunDebris: any failure removes what its run changed, the exception goes on as it was", "[unit][versions][debris]") {
+    const auto root = Root("run_debris");
+    const auto old = std::filesystem::file_time_type::clock::now() - std::chrono::minutes(60);
+    MakePass(root, "depth_raw", "sha256:signed", "2026-11-29T10:00:00Z", 2);  // signed, not touched by the run
+    MakePass(root, "mv_raw", "", "2026-11-29T10:00:00Z", 2);                  // unsigned, not touched
+    MakePass(root, "color_nr", "sha256:nr", "2026-11-29T10:00:00Z", 3);       // signed, a frame rewritten in place by the run
+    for (const char* pass : {"depth_raw", "mv_raw", "color_nr"})
+        for (const auto& e : std::filesystem::directory_iterator(root / pass)) std::filesystem::last_write_time(e.path(), old);
+    const std::string nrFrame = Manifest::Load(root / "color_nr").FrameFileName(0);
+    const std::vector<std::filesystem::path> dirs{root / "color_sr", root / "depth_raw", root / "mv_raw", root / "color_nr"};
+    try {
+        (void)WithoutRunDebris("upscale", dirs, [&]() -> int {
+            MakePass(root, "color_sr", "", "", 6);  // what a PassWriter leaves when it Finishes while unwinding
+            std::ofstream(root / "color_nr" / nrFrame, std::ios::binary) << "y";
+            throw std::runtime_error("upscale: frame size changed mid-stream");
+        });
+        FAIL("the failure did not go on");
+    } catch (const std::runtime_error& e) {
+        CHECK(std::string(e.what()) == "upscale: frame size changed mid-stream");
+    }
+    CHECK_FALSE(std::filesystem::exists(root / "color_sr"));
+    CHECK_FALSE(std::filesystem::exists(root / "color_nr"));
+    REQUIRE(Manifest::Exists(root / "depth_raw"));
+    CHECK(Manifest::Load(root / "depth_raw").fingerprint == "sha256:signed");
+    CHECK(std::filesystem::exists(root / "depth_raw" / Manifest::Load(root / "depth_raw").FrameFileName(1)));
+    CHECK(Manifest::Exists(root / "mv_raw"));
+    // a frame of another colour class (TC-2) and an exception that is no std::exception: removed, rethrown as they were
+    ColorClassChange change;
+    change.index = 6;
+    CHECK_THROWS_AS(WithoutRunDebris("nr", {root / "color_nr"},
+                                     [&](RunWrites&) -> int {
+                                         MakePass(root, "color_nr", "", "", 6);
+                                         throw ColourClassChanged(change, "nr: frame 6 and on are SDR");
+                                     }),
+                    ColourClassChanged);
+    CHECK_FALSE(std::filesystem::exists(root / "color_nr"));
+    CHECK_THROWS_AS(WithoutRunDebris("fg", {root / "color_fg"},
+                                     [&]() -> int {
+                                         MakePass(root, "color_fg", "", "", 1);
+                                         throw 42;
+                                     }),
+                    int);
+    CHECK_FALSE(std::filesystem::exists(root / "color_fg"));
+    // a run that returns: what it wrote stays, its result comes back
+    CHECK(WithoutRunDebris("upscale", {root / "color_sr"}, [&] {
+              MakePass(root, "color_sr", "", "", 2);
+              return 7;
+          }) == 7);
+    CHECK(Manifest::Exists(root / "color_sr"));
+    // nothing written before the failure: the folders stay as they were (MakePass writes its frames after the manifest - a PassWriter
+    // never does: the times of another run's pass, as for the folders above)
+    for (const auto& e : std::filesystem::directory_iterator(root / "color_sr")) std::filesystem::last_write_time(e.path(), old);
+    CHECK_THROWS_AS(WithoutRunDebris("depth", {root / "depth_raw", root / "mv_raw", root / "color_sr"}, []() -> int { throw std::runtime_error("init"); }),
+                    std::runtime_error);
+    CHECK(Manifest::Exists(root / "depth_raw"));
+    CHECK(Manifest::Exists(root / "mv_raw"));
+    CHECK(Manifest::Exists(root / "color_sr"));
+    // a run that says its passes complete (RunFg: the pipeline's Finish through RunWrites): a failure after it - its result handed on,
+    // the backend released - leaves them; a Finish that throws does not count
+    struct FakePipeline {
+        std::function<void()> finish;
+        void Finish() { finish(); }
+    };
+    FakePipeline writesPass{[&] { MakePass(root, "color_fg", "", "", 3); }};
+    CHECK_THROWS_AS(WithoutRunDebris("fg", {root / "color_fg"},
+                                     [&](RunWrites& writes) -> int {
+                                         writes.Finish(writesPass);
+                                         CHECK(writes.Complete());
+                                         throw std::runtime_error("device removed");
+                                     }),
+                    std::runtime_error);
+    REQUIRE(Manifest::Exists(root / "color_fg"));
+    CHECK(Manifest::Load(root / "color_fg").frameCount == 3);
+    std::filesystem::remove_all(root / "color_fg");
+    FakePipeline failsToFinish{[&] {
+        MakePass(root, "color_fg", "", "", 2);
+        throw std::runtime_error("depth: 1 frame(s) left in the temporal alignment buffer");
+    }};
+    CHECK_THROWS_AS(WithoutRunDebris("fg", {root / "color_fg"},
+                                     [&](RunWrites& writes) -> int {
+                                         writes.Finish(failsToFinish);
+                                         return 0;
+                                     }),
+                    std::runtime_error);
+    CHECK_FALSE(std::filesystem::exists(root / "color_fg"));
 }

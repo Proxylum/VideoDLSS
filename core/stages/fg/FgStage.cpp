@@ -7,6 +7,7 @@
 
 #include "convert/ColorPlan.h"
 #include "gpu/GpuFrameCache.h"
+#include "pipeline/PassDebris.h"
 #include "pipeline/Pipeline.h"
 #include "stages/StageColour.h"
 #include "util/Error.h"
@@ -310,7 +311,7 @@ void FgStage::Shutdown() {
 
 namespace {
 FgRunResult RunFgWriting(VideoDecoder& decoder, D3D12Device& device, FgStageOptions options, int64_t maxFrames, const std::function<void(int64_t)>& progress,
-                         const nlohmann::json& params, const std::function<void(const FgRunResult&)>& onWritten) {
+                         const nlohmann::json& params, const std::function<void(const FgRunResult&)>& onWritten, RunWrites& writes) {
     const auto& info = decoder.Info();
     const ColorPlan plan = ResolveColor(info);
     ApplyStageColour(options, plan, info, "fg");  // TC-2: process (its child process too), the standalone command and the GUI's stage run alike
@@ -336,7 +337,7 @@ FgRunResult RunFgWriting(VideoDecoder& decoder, D3D12Device& device, FgStageOpti
         ++n;
         if (progress) progress(n);
     }
-    pipeline.Finish();
+    writes.Finish(pipeline);  // color_fg complete: a failure after it (onWritten, the backend released) leaves it (WithoutRunDebris)
     FgRunResult r;
     r.stats = raw->GetStats();
     r.outDir = raw->OutDir();
@@ -352,7 +353,7 @@ FgRunResult RunFg(VideoDecoder& decoder, D3D12Device& device, FgStageOptions opt
                   const std::function<void(const FgRunResult&)>& onWritten) {
     std::vector<std::filesystem::path> dirs;  // the folder the run writes (FgStage::OutDir)
     if (!options.outputDir.empty()) dirs.push_back(options.outputDir / "color_fg");
-    return WithoutClassChangeDebris("fg", dirs, [&] { return RunFgWriting(decoder, device, std::move(options), maxFrames, progress, params, onWritten); });
+    return WithoutRunDebris("fg", dirs, [&](RunWrites& writes) { return RunFgWriting(decoder, device, std::move(options), maxFrames, progress, params, onWritten, writes); });
 }
 
 }  // namespace dlssvid

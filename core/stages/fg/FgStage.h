@@ -119,7 +119,9 @@ struct FgRunResult {
 };
 // `onWritten`: called with the result once color_fg is complete on disk, before the backend is released (NGX unload is
 // where a driver fault ends a process most often - the fg process reports its result there, audit fg-2). A frame of another colour
-// class than the plan's stops it (ColourClassChanged) with what it wrote of color_fg removed (WithoutClassChangeDebris, stages/StageColour.h).
+// class than the plan's stops it (ColourClassChanged); that or any other failure leaves no color_fg cut at it: what the run wrote of it
+// is removed (WithoutRunDebris, pipeline/PassDebris.h). A failure once color_fg is complete - in `onWritten`, releasing the backend -
+// leaves it (RunWrites).
 FgRunResult RunFg(VideoDecoder& decoder, D3D12Device& device, FgStageOptions options, int64_t maxFrames = -1, const std::function<void(int64_t)>& progress = {},
       const nlohmann::json& params = nlohmann::json::object(), const std::function<void(const FgRunResult&)>& onWritten = {});
 

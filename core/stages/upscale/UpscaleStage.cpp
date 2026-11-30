@@ -6,6 +6,7 @@
 
 #include "convert/ColorPlan.h"
 #include "gpu/GpuFrameCache.h"
+#include "pipeline/PassDebris.h"
 #include "pipeline/Pipeline.h"
 #include "stages/StageColour.h"
 #include "stages/upscale/Jitter.h"
@@ -432,7 +433,7 @@ UpscaleRunResult RunUpscaleWriting(VideoDecoder& decoder, D3D12Device& device, U
 UpscaleRunResult RunUpscale(VideoDecoder& decoder, D3D12Device& device, UpscaleStageOptions options, int64_t maxFrames, const std::function<void(int64_t)>& progress, const nlohmann::json& params) {
     std::vector<std::filesystem::path> dirs;  // the folder the run writes (UpscaleStage::OutDir)
     if (!options.outputDir.empty()) dirs.push_back(options.outputDir / "color_sr");
-    return WithoutClassChangeDebris("upscale", dirs, [&] { return RunUpscaleWriting(decoder, device, std::move(options), maxFrames, progress, params); });
+    return WithoutRunDebris("upscale", dirs, [&] { return RunUpscaleWriting(decoder, device, std::move(options), maxFrames, progress, params); });
 }
 
 }  // namespace dlssvid
