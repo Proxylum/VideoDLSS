@@ -11,6 +11,7 @@
 #include <QLocale>
 #include <QMouseEvent>
 #include <QElapsedTimer>
+#include <QFontInfo>
 #include <QFormLayout>
 #include <QHelpEvent>
 #include <QLabel>
@@ -11903,9 +11904,12 @@ TEST_CASE("Passthrough notes follow the project's encoder: hevc_nvenc gives no 8
 // the scroll area's viewport and the panel scrolled sideways. Each card's least width with the content's margins fits the viewport -
 // with the vertical scroll bar and without, «Ещё настройки» open, the engineer mode, a shown NR preview with the cursor outside it,
 // the chips of cuts and of near ones; the head's subtitle and buttons wrap without running into each other, and keep one line where
-// the panel is wide; the NR preview's rows are never wider than their widest control.
-TEST_CASE("ProjectPanel at 900 px under the theme: every stage card fits the viewport, nothing scrolls sideways", "[app][panel][theme][regression]") {
+// the panel is wide; the NR preview's rows are never wider than their widest control. Measured with the system's fonts: ctest runs it
+// as app.real_fonts on the windows platform (tests/CMakeLists.txt) - the offscreen one draws every glyph as a box.
+TEST_CASE("ProjectPanel at 900 px under the theme: every stage card fits the viewport, nothing scrolls sideways", "[app][panel][theme][regression][.real-fonts]") {
     App();
+    INFO("platform " << QGuiApplication::platformName().toStdString() << ": the widths of text need a font database (QT_QPA_PLATFORM=windows)");
+    REQUIRE_FALSE(QFontInfo(QApplication::font()).family().isEmpty());
     ApplyTheme(App());
     const auto d = Dir("panel_fit");
     // a cut every two frames: «dlssvid scenes» (FFV1 decodes on the CPU) lists 11 - eight chips and «ещё 3…»
