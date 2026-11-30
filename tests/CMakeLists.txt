@@ -175,6 +175,11 @@ if(DLSSVID_BUILD_APP)
   set_tests_properties(app.platform_plugin_missing_fails_fast PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=nonexistent" TIMEOUT 60
     PASS_REGULAR_EXPRESSION "platform plugin qnonexistent.dll not found")
+  # TASK-0085: the cases tagged [.real-fonts] measure text, so they run on the windows platform (their windows off screen,
+  # WA_DontShowOnScreen): the offscreen one has no font database on Windows - every glyph a box as wide as the font's pixel size,
+  # «Стабилизация» 156 px instead of 83 - and widths measured there say nothing of the app's. Hidden ([.]), discovery leaves them out.
+  add_test(NAME app.real_fonts COMMAND dlssvid_app_tests "[.real-fonts]" WORKING_DIRECTORY "${DLSSVID_TEST_CWD}")
+  set_tests_properties(app.real_fonts PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=windows")
 endif()
 
 # ---- Golden tests (stage 8): the whole pipeline through the CLI against stored reference frames; runs against
