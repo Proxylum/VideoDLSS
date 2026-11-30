@@ -109,6 +109,7 @@ TEST_CASE("dlssvid process --plan decides without running; passes list / use / g
         CHECK(!v["fingerprint"].get<std::string>().empty());
         CHECK(v["frames"].get<int>() >= 4);  // color_fg: 7 = FgFrameCount(4, 2)
         CHECK(v["bytes"].get<uint64_t>() > 0);
+        CHECK_FALSE(v.contains("source_format"));  // TASK-0083 (TC-3): an SDR source's labels hold no colour token - the JSON as before
     }
 
     // a new intensity: nr and fg get new versions, the old ones are kept

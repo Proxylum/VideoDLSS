@@ -49,6 +49,19 @@ struct PlanNote {
     bool operator==(const PlanNote&) const = default;
 };
 
+// TASK-0083 (HDR step TC-3): the colour a processed or passed-through result is written in, off the SDR path (PlanColourOf). SdrFromHdr:
+// a colour pass of PQ / HLG, SDR BT.709 tagged {range, 1, 1, 1}; Codes: a colour pass of wide gamut / log, the codes under the source's
+// tags (WrittenTags); AsIs: no colour pass (every stage off, guides only, --passthrough, a stopped source passed through) - the source as
+// it is, under the tags passthrough writes. The source's class is not here: the GUI takes it from the source's SourceColor.
+struct PlanColour {
+    enum class Domain : uint8_t { SdrFromHdr, Codes, AsIs };
+    Domain domain = Domain::AsIs;
+    ColorTags tags;  // the tags the encoder is given: EncodeTags() with a colour pass, PassthroughTags() without one (what the container
+                     // keeps of them the encode.* notes say)
+    bool operator==(const PlanColour&) const = default;
+};
+std::string_view ToString(PlanColour::Domain d);  // "sdr_from_hdr", "codes", "as_is" (the plan's JSON)
+
 // How one source is read, shown and written (TASK-0075): every consumer takes its colour from here, so all of them see the same thing.
 // - An SDR source on the legacy path (SourceColor::legacyPath) is read as before: every role ColorInfoFromStream, the result tagged with
 //   the matrix and range used and the source's primaries and transfer; its passes carry no colour token.
@@ -56,6 +69,8 @@ struct PlanNote {
 //   is SDR BT.709 tagged {range, 1, 1, 1}; the viewport, info, compare and export's codes read the codes as they are.
 // - Wide gamut and log curves: every role reads the codes under the source's tags (no conversion), the result keeps its tags.
 // - Anything else has its processing stopped (ColourStop): the roles that would process it throw ColourUnsupported; passthrough writes it.
+// Recent projects' thumbnails (TC-3, Thumbnail()) read as the guides do - legacy as before, SDR BT.709 from HDR, the codes of wide gamut
+// and log -, a stopped source as the viewport does.
 class ColorPlan {
 public:
     SourceClass cls = SourceClass::Legacy;  // SourceColor::cls
@@ -71,7 +86,9 @@ public:
     const ColorInfo& ResultEncode() const;  // RGB -> YUV of a processed result: the same
     const ColorTags& EncodeTags() const;    // the tags of a processed result: the same
     const ColorInfo& Codes() const;         // the codes as they are (export's HDR branch): throws when codes != None
-    const ColorInfo& View() const { return viewDecode_; }           // viewport, thumbnails, info: never throws
+    const ColorInfo& View() const { return viewDecode_; }           // viewport, info: never throws
+    // recent projects' thumbnails (TASK-0083, TC-3): Guide()'s reading, a stopped source's View() - never throws (the GUI's worker thread)
+    const ColorInfo& Thumbnail() const { return process == ColourStop::None ? guideDecode_ : viewDecode_; }
     const ColorInfo& MeasureDecode() const { return measureDecode_; }  // compare: the codes of the source's domain, never throws
     const ColorTags& PassthroughTags() const { return passthroughTags_; }  // passthrough: legacy as before; else WrittenTags
     const HdrStatic& PassthroughMeta() const { return passthroughMeta_; }  // a PQ / HLG source's MDCV / CLL / amve for passthrough
@@ -91,6 +108,15 @@ private:
 };
 
 ColorPlan ResolveColor(const VideoStreamInfo& info);
+
+// TASK-0083 (TC-3): the result's colour of a plan - nullopt on the legacy path; with a colour pass encoded (`colourPass`) SdrFromHdr
+// (FromHdr) or Codes, tagged EncodeTags() (throws ColourUnsupported for a stopped plan: Prepare refused its stages before); without one
+// AsIs, tagged PassthroughTags().
+std::optional<PlanColour> PlanColourOf(const ColorPlan& plan, bool colourPass);
+// The words of `process --plan`'s line "colour: ..." (the result's; `info`'s colour line is the source's): "SDR BT.709 from HDR - matrix
+// bt709, primaries bt709, transfer bt709, range tv", "the codes as they are, under the source's tags - ...", "the source as it is, with
+// its HDR - ..." (a PQ / HLG transfer) or "... with its colour tags - ...".
+std::string PlanColourWords(const PlanColour& c);
 
 // A stop, thrown by RequireColour and by ColorPlan's processing roles: its kind and the source's class for the GUI's words.
 class ColourUnsupported : public Error {

@@ -233,6 +233,63 @@ TEST_CASE("Versions made in the same second are ordered by the manifest write ti
     CHECK(Ids(ListPassVersions(root, "color_sr")) == std::vector<std::string>{"current", "20261012-100000_00000000"});
 }
 
+// TASK-0083 (HDR step TC-3): a version carries its manifest's label of the source (source.format) - the current one and the history alike,
+// for the versions panel's mark of another colour reading; `dlssvid passes list|gc --json` (ToJson) says it as "source_format" only when it
+// holds a colour token, so an SDR project's JSON keeps its bytes.
+TEST_CASE("A pass version keeps its source label; its JSON says it only with a colour token", "[unit][versions]") {
+    const auto root = Root("source_format");
+    auto label = [&](const std::string& format) {
+        Manifest m = Manifest::Load(root / "color_sr");
+        m.sourceFormat = format;
+        m.Save(root / "color_sr");
+    };
+    MakePass(root, "color_sr", "sha256:aaaa1111ffff", "2026-11-30T10:00:00Z", 2);
+    for (const std::string format : {"yuv420p10+c.pq.sdr1", "yuv420p10+r90+g.hlg.sdr1", "yuv444p12+c.log"}) {
+        label(format);
+        const auto cur = CurrentPassVersion(root, "color_sr");
+        REQUIRE(cur);
+        CHECK(cur->sourceFormat == format);
+        CHECK(cur->ToJson().value("source_format", std::string()) == format);
+    }
+    for (const std::string format : {"yuv420p10", "yuv420p+r90", "yuv420p", ""}) {  // an SDR source's labels, a pass from before them
+        label(format);
+        const auto cur = CurrentPassVersion(root, "color_sr");
+        REQUIRE(cur);
+        CHECK(cur->sourceFormat == format);
+        CHECK_FALSE(cur->ToJson().contains("source_format"));
+    }
+    // the source's hash as well (review r1 of TC-3: the versions panel tells a version of another file by it) - never in the JSON
+    {
+        const auto cur = CurrentPassVersion(root, "color_sr");
+        REQUIRE(cur);
+        CHECK(cur->sourceHash == "sha256:src");
+        CHECK_FALSE(cur->ToJson().contains("source_hash"));
+        CHECK(cur->ToJson().dump().find("sha256:src") == std::string::npos);
+    }
+    // the history keeps them, and so does gc's report of a version it removes
+    label("yuv420p10+c.2020");
+    {
+        Manifest m = Manifest::Load(root / "color_sr");
+        m.sourceHash = "sha256:other";
+        m.Save(root / "color_sr");
+    }
+    const auto id = RetirePassVersion(root, "color_sr");
+    REQUIRE(id);
+    MakePass(root, "color_sr", "sha256:bbbb2222ffff", "2026-11-30T10:10:00Z", 2);
+    const auto all = ListPassVersions(root, "color_sr");
+    REQUIRE(all.size() == 2);
+    CHECK(all[0].sourceFormat.empty());
+    CHECK(all[0].sourceHash == "sha256:src");
+    CHECK_FALSE(all[0].ToJson().contains("source_format"));
+    CHECK(all[1].id == *id);
+    CHECK(all[1].sourceHash == "sha256:other");
+    CHECK(all[1].sourceFormat == "yuv420p10+c.2020");
+    CHECK(all[1].ToJson().value("source_format", std::string()) == "yuv420p10+c.2020");
+    const PassGcReport gc = GcPassVersions(root, 1, "color_sr");
+    REQUIRE(gc.removed.size() == 1);
+    CHECK(gc.removed[0].ToJson().value("source_format", std::string()) == "yuv420p10+c.2020");
+}
+
 // TASK-0082 (review r2 of TC-2): the debris of a run that stopped (pipeline/PassDebris). A stage stopped by a frame of another colour class
 // removes what its run changed only (ChangedByRun) - a folder it made, a manifest it wrote, frames written after the manifest that was
 // there; a pass it did not touch stays, signed or not. fg's rule of `process` (IsRunDebris) takes an unsigned pass in place for its

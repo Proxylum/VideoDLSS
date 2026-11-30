@@ -1534,8 +1534,8 @@ TEST_CASE("RecentPreviews: a turned clip's thumbnail and line as shown; one the 
     CHECK(p.meta == QString::fromUtf8("32×48 24 fps"));
 }
 
-// TASK-0080 (TC-1, guard of the SDR path): the thumbnail key of an SDR video is the "v3" formula of the file stamps - HDR sources get a
-// colour token in TC-3, an SDR one keeps its cached PNG. The stamp is computed here, not taken from RecentPreviews.
+// TASK-0080 (TC-1, guard of the SDR path): the thumbnail key of an SDR video is the "v3" formula of the file stamps - HDR sources have a
+// colour token after them since TC-3 (A7 below), an SDR one keeps its cached PNG. The stamp is computed here, not taken from RecentPreviews.
 TEST_CASE("RecentPreviews: the thumbnail key of an SDR video is the v3 formula", "[app][previews][hdr][regression]") {
     App();
     const auto d = Dir("previews_sdr_key");
@@ -1555,6 +1555,164 @@ TEST_CASE("RecentPreviews: the thumbnail key of an SDR video is the v3 formula",
     };
     CHECK(RecentPreviews::CacheFile(clip, {}) == file("v3\n" + stamp(clip) + "\n"));
     CHECK(RecentPreviews::CacheFile(clip, result) == file("v3\n" + stamp(clip) + "\n" + stamp(result)));
+}
+
+// TASK-0083 (HDR step TC-3, A7): a thumbnail reads the shown file (the result when there is one) as ColorPlan::Thumbnail() says - PQ and
+// HLG as SDR BT.709 from HDR (the guides' reading; HLG of a ProRes whose colr says 9/9/14 by its first look), a stopped source as the
+// viewport shows it (ICtCp, a Dolby Vision IPT base, mixed signalling by its first frame) - and its cache key has that reading's token
+// after the stamps (D28: a stopped one's "stop.<kind>"), so the PNG the build before cached under "v3" is not reused; an SDR video keeps
+// "v3". One probe gives both, its look the only one at the file; a file it cannot open reads no PNG. Flat frames: after Cover every
+// pixel is alike, R = G = B (tc-plan §6: PQ 573 -> 230.50, HLG 721 -> 230.38; the codes untranslated 573 -> 148, 721 -> 191).
+TEST_CASE("Thumbnails of HDR sources are translated and keyed with the token; SDR keeps v3", "[app][previews][hdr][regression]") {
+    App();
+    const auto d = Dir("previews_hdr");
+    const QString cache = Q(d / "cache");
+    RecentPreviews::SetCacheDir(cache);
+    QDir().mkpath(cache);
+    auto stamp = [](const QString& f) {
+        const QFileInfo fi(f);
+        return f + "|" + QString::number(fi.size()) + "|" + QString::number(fi.lastModified().toMSecsSinceEpoch());
+    };
+    auto file = [&](const QString& text) {
+        return cache + "/" + QString::fromLatin1(QCryptographicHash::hash(text.toUtf8(), QCryptographicHash::Sha1).toHex()) + ".png";
+    };
+    // a thumbnail cached under `png` before: one colour, its own line
+    auto cached = [](const QString& png, Qt::GlobalColor colour, const char* meta) {
+        QImage old(RecentPreviews::kWidth * RecentPreviews::kScale, RecentPreviews::kHeight * RecentPreviews::kScale, QImage::Format_RGB32);
+        old.fill(colour);
+        old.setText("meta", meta);
+        REQUIRE(old.save(png));
+    };
+    auto greyIn = [](const RecentPreviews::Preview& p, int lo, int hi) {
+        REQUIRE_FALSE(p.image.isNull());
+        const QRgb px = p.image.convertToFormat(QImage::Format_RGB32).pixel(96, 40);
+        INFO("R/G/B " << qRed(px) << "/" << qGreen(px) << "/" << qBlue(px));
+        for (const int v : {qRed(px), qGreen(px), qBlue(px)}) {
+            CHECK(v >= lo);
+            CHECK(v <= hi);
+        }
+    };
+    const FlatPicture pqGrey{{573, 512, 512}, {}};   // 10-bit: 203.70 nits PQ, the same level as HLG 721
+    const FlatPicture hlgGrey{{721, 512, 512}, {}};
+    ClipSpec sdrSpec = Small();  // SDR BT.709, 10-bit FFV1: the legacy path
+    sdrSpec.color = Tags(1, 1, 1);
+    {
+        INFO("PQ in FFV1: SDR BT.709 from HDR under the token g.pq.sdr1; the PNG of the v3 key not reused, the token's read back");
+        const QString pq = Q(WriteFlatClip(d / "pq.mkv", PqFfv1Spec(), pqGrey));
+        const QString v3 = file("v3\n" + stamp(pq) + "\n");
+        REQUIRE(RecentPreviews::CacheFile(pq, {}) == v3);
+        cached(v3, Qt::red, "old");
+        const RecentPreviews::Preview p = RecentPreviews::Make(pq);
+        CHECK(p.meta == QString::fromUtf8("64×48 24 fps"));
+        greyIn(p, 230, 231);  // not 148: the codes untranslated
+        const QString keyed = file("v3\n" + stamp(pq) + "\n\ng.pq.sdr1");
+        CHECK(RecentPreviews::CacheFile(pq, {}, "g.pq.sdr1") == keyed);
+        CHECK(QFileInfo::exists(keyed));
+        cached(keyed, Qt::blue, "keyed");  // the PNG Make reads is the token's
+        CHECK(RecentPreviews::Make(pq).meta == "keyed");
+    }
+    {
+        INFO("ProRes HLG (colr 9/9/14, frame headers 9/9/18), just written: HLG by the first look, the file looked at once");
+        const auto clip = WriteFlatClip(d / "hlg.mov", HlgProResSpec(), hlgGrey);
+        const QString hlg = Q(clip);
+        const int64_t looks = FirstFrameDecodes();
+        const RecentPreviews::Preview p = RecentPreviews::Make(hlg);
+        // the probe's look only - the frames read with its colour (a look at a file written in the last 2 s is not cached: a reader of
+        // the frames looking itself would decode it again)
+        CHECK(FirstFrameDecodes() == looks + 1);
+        greyIn(p, 229, 231);  // not 191: its codes by colr 9/9/14 alone (wide gamut)
+        CHECK(QFileInfo::exists(file("v3\n" + stamp(hlg) + "\n\ng.hlg.sdr1")));
+        // after Make, so that its probe met no look cached: the class is the first look's, the tags alone say wide gamut
+        CHECK(ResolveColor(VideoDecoder(clip, VideoDecoder::Probe()).Info()).GuideToken() == "g.hlg.sdr1");
+        VideoDecoder::Options tagsOnly = VideoDecoder::Probe();
+        tagsOnly.colorProbe = false;
+        CHECK(VideoDecoder(clip, tagsOnly).Info().color.cls == SourceClass::Wide);
+    }
+    {
+        INFO("ProRes HLG of an hour ago: its look cached by the first make, a make from the PNG decodes no frame for it");
+        const auto clip = WriteFlatClip(d / "hlg_aged.mov", HlgProResSpec(), hlgGrey);
+        std::filesystem::last_write_time(clip, std::filesystem::file_time_type::clock::now() - std::chrono::minutes(60));
+        const QString hlg = Q(clip);  // the stamp after the ageing
+        const int64_t first = FirstFrameDecodes();
+        const RecentPreviews::Preview p = RecentPreviews::Make(hlg);
+        CHECK(FirstFrameDecodes() == first + 1);
+        greyIn(p, 229, 231);
+        CHECK(QFileInfo::exists(file("v3\n" + stamp(hlg) + "\n\ng.hlg.sdr1")));
+        const int64_t second = FirstFrameDecodes();
+        CHECK(RecentPreviews::Make(hlg).meta == p.meta);
+        CHECK(FirstFrameDecodes() == second);
+    }
+    {
+        INFO("stopped sources give a thumbnail read as the viewport does (View()), keyed by their stop: ICtCp, a Dolby Vision IPT base");
+        ClipSpec ictcpSpec = Small();
+        ictcpSpec.color = Tags(14, 9, 16);
+        const auto ictcp = WriteFlatClip(d / "ictcp.mkv", ictcpSpec, pqGrey);
+        const RecentPreviews::Preview p = RecentPreviews::Make(Q(ictcp));
+        greyIn(p, 147, 149);  // its codes by the reading of before (ColorInfoFromStream): no SDR from HDR
+        CHECK(QFileInfo::exists(file("v3\n" + stamp(Q(ictcp)) + "\n\nstop.matrix")));
+        const ColorPlan ictcpPlan = ResolveColor(VideoDecoder(ictcp, VideoDecoder::Probe()).Info());
+        CHECK_FALSE(ictcpPlan.legacy);
+        CHECK(ictcpPlan.process == ColourStop::Matrix);
+        ClipSpec dvSpec = Small("ffv1", "yuv420p");
+        DoviConf p5;
+        p5.profile = 5;
+        dvSpec.hdr.dovi = p5;
+        dvSpec.color = Tags(2, 2, 2, 2);
+        const auto dv = WriteFlatClip(d / "dv5.mkv", dvSpec, FlatPicture{{128, 128, 128}, {}});
+        const RecentPreviews::Preview q = RecentPreviews::Make(Q(dv));
+        CHECK_FALSE(q.image.isNull());
+        CHECK(QFileInfo::exists(file("v3\n" + stamp(Q(dv)) + "\n\nstop.dolby vision ipt")));
+        const ColorPlan dvPlan = ResolveColor(VideoDecoder(dv, VideoDecoder::Probe()).Info());
+        CHECK_FALSE(dvPlan.legacy);
+        CHECK(dvPlan.process == ColourStop::DolbyVisionIpt);
+    }
+    {
+        INFO("mixed signalling (colr PQ BT.2020, frames SDR BT.709): read by its first frame as the viewport does; the v3 PNG not reused");
+        ClipSpec mixedSpec = Small("prores_ks", "yuv422p10le", 2);
+        mixedSpec.color = Tags(9, 9, 16);
+        mixedSpec.frameColor = [](int64_t) { return Tags(1, 1, 1); };
+        const auto clip = WriteFlatClip(d / "mixed.mov", mixedSpec, pqGrey);
+        const QString mixed = Q(clip);
+        cached(file("v3\n" + stamp(mixed) + "\n"), Qt::red, "old");
+        const RecentPreviews::Preview p = RecentPreviews::Make(mixed);
+        CHECK(p.meta == QString::fromUtf8("64×48 24 fps"));
+        greyIn(p, 147, 149);  // not 230: SDR from HDR of its codec parameters
+        CHECK(QFileInfo::exists(file("v3\n" + stamp(mixed) + "\n\nstop.layers differ")));
+        VideoDecoder::Options tagsOnly = VideoDecoder::Probe();
+        tagsOnly.colorProbe = false;
+        CHECK(VideoDecoder(clip, tagsOnly).Info().color.cls == SourceClass::Pq);
+    }
+    {
+        INFO("the shown file's token: the result's when there is one, not the source's");
+        const QString sdr = Q(WriteFlatClip(d / "sdr.mkv", sdrSpec, hlgGrey));
+        const QString pq = Q(WriteFlatClip(d / "pq_source.mkv", PqFfv1Spec(), pqGrey));
+        const QString pqResult = Q(WriteFlatClip(d / "pq_result.mkv", PqFfv1Spec(), pqGrey));
+        const QString sdrResult = Q(WriteFlatClip(d / "sdr_result.mkv", sdrSpec, hlgGrey));
+        const RecentPreviews::Preview sdrToPq = RecentPreviews::Make(sdr, pqResult);
+        CHECK(sdrToPq.meta == QString::fromUtf8("64×48 24 fps → 64×48 24 fps"));
+        greyIn(sdrToPq, 230, 231);
+        CHECK(QFileInfo::exists(file("v3\n" + stamp(sdr) + "\n" + stamp(pqResult) + "\ng.pq.sdr1")));
+        const RecentPreviews::Preview pqToSdr = RecentPreviews::Make(pq, sdrResult);
+        greyIn(pqToSdr, 190, 192);  // 721 by BT.709: 191.25
+        CHECK(QFileInfo::exists(file("v3\n" + stamp(pq) + "\n" + stamp(sdrResult))));
+        INFO("an SDR video alone: the v3 key of before");
+        greyIn(RecentPreviews::Make(sdr), 190, 192);
+        CHECK(QFileInfo::exists(file("v3\n" + stamp(sdr) + "\n")));
+    }
+    {
+        INFO("a file that cannot be opened reads no PNG of the v3 key: no line, no image, no retry");
+        const auto broken = d / "broken.mkv";
+        {
+            std::ofstream out(broken, std::ios::binary);
+            out << "not a video";
+        }
+        const QString png = file("v3\n" + stamp(Q(broken)) + "\n");
+        cached(png, Qt::red, "old");
+        const RecentPreviews::Preview p = RecentPreviews::Make(Q(broken));
+        CHECK(p.image.isNull());
+        CHECK(p.meta.isEmpty());
+        CHECK_FALSE(p.retry);
+    }
 }
 
 TEST_CASE("Stage cards name the recompute of a source now shown turned and of the long-side 4K cap", "[app][orientation][regression]") {
@@ -11822,6 +11980,629 @@ TEST_CASE("The card and the NR preview name a changed colour reading", "[app][hd
     CHECK(depthCard() == QString::fromUtf8("пересчёт: ") + hdr);
     relabel("yuv420p");  // the layout differs too: another source, as before TC-2
     CHECK(depthCard() == QString::fromUtf8("другой исходник"));
+}
+
+// ---- TASK-0083 (HDR step TC-3): the result's colour and the versions of another reading in the GUI ------------------------------------
+
+namespace {
+// The versions panel's state labels by {the pass as the panel names it, whether the version is the current one} (column 5 of its grid)
+std::map<std::pair<QString, bool>, QLabel*> VersionStates(ProjectPanel& panel) {
+    std::map<std::pair<QString, bool>, QLabel*> out;
+    for (QLabel* l : panel.findChildren<QLabel*>()) {
+        const bool current = l->text().startsWith(QString::fromUtf8("текущая"));
+        if (!current && !l->text().startsWith(QString::fromUtf8("предыдущая"))) continue;
+        auto* grid = l->parentWidget() ? qobject_cast<QGridLayout*>(l->parentWidget()->layout()) : nullptr;
+        if (!grid || grid->indexOf(l) < 0) continue;
+        int row = 0, col = 0, rows = 0, cols = 0;
+        grid->getItemPosition(grid->indexOf(l), &row, &col, &rows, &cols);
+        QLayoutItem* name = grid->itemAtPosition(row, 0);
+        if (col != 5 || !name || !qobject_cast<QLabel*>(name->widget())) continue;
+        out[{qobject_cast<QLabel*>(name->widget())->text(), current}] = l;
+    }
+    return out;
+}
+// A pass of `kind` (two frames) in `dir` whose manifest records the source label `label`
+void WriteLabelledPass(const std::filesystem::path& dir, PassKind kind, const char* label) {
+    {
+        PassWriter w(dir, Manifest::ForPass(kind, 64, 48, FileFormat::Exr));
+        for (int f = 0; f < 2; ++f) w.WriteFrame(f, MakePassImage(kind, 64, 48));
+        w.Finish();
+    }
+    Manifest m = Manifest::Load(dir);
+    m.sourceFormat = label;
+    m.Save(dir);
+}
+// A project of the clip `name`.mkv in `d` (its colour tags `tags`) over the same passes in `name`_passes - versions of each stage's
+// passes made from several readings of the source's colour, an unlabelled one, a folder of the user's -, every stage off, opened in
+// `model` with its plan built
+void OpenVersionsProject(AppModel& model, const std::filesystem::path& d, const std::string& name, RawTags tags) {
+    const auto root = d / (name + "_passes");
+    WriteLabelledPass(root / "color_sr", PassKind::ColorSr, "yuv420p10+c.pq.sdr1");
+    REQUIRE(RetirePassVersion(root, "color_sr"));
+    WriteLabelledPass(root / "color_sr", PassKind::ColorSr, "yuv420p10");  // current: `process` before TC-2
+    WriteLabelledPass(root / "color_nr", PassKind::ColorNr, "yuv420p10");
+    REQUIRE(RetirePassVersion(root, "color_nr"));
+    WriteLabelledPass(root / "color_nr", PassKind::ColorNr, "yuv420p10+c.pq.sdr1");
+    WriteLabelledPass(root / "depth_dlss", PassKind::DepthDlss, "yuv420p10+g.pq.sdr1");
+    REQUIRE(RetirePassVersion(root, "depth_dlss"));
+    WriteLabelledPass(root / "depth_dlss", PassKind::DepthDlss, "yuv420p10+c.pq.sdr1");  // a guide with the colour stages' token
+    WriteLabelledPass(root / "mv_dlss", PassKind::MvDlss, "yuv420p10");
+    WriteLabelledPass(root / "color_fg", PassKind::ColorFg, "");
+    WriteLabelledPass(root / "my_pass", PassKind::ColorSr, "yuv420p10");  // a folder of the user's: no stage
+    Project p = Project::Create(PqClip(d, (name + ".mkv").c_str(), tags), root);
+    for (auto& st : p.stages) st.enabled = false;
+    p.resultVideo = d / (name + "_result.mkv");
+    p.codec = "ffv1";
+    p.Save(d / (name + ".dlssvid.json"));
+    model.openProject(Q(d / (name + ".dlssvid.json")));
+    model.refreshPlan();
+    REQUIRE(model.planError().isEmpty());
+}
+}  // namespace
+
+// TASK-0083 (A8): «Что получится» names the result's colour off the SDR path - SDR BT.709 from HDR, the codes under the source's tags, the
+// source as it is (with its HDR for PQ / HLG only: ред. №22) - in TC-2's words, and hides the row for an SDR source and without a plan
+TEST_CASE("The outcome card names the result's colour", "[app][hdr]") {
+    using D = PlanColour::Domain;
+    auto of = [](RawTags tags, std::string_view layout = "420", std::function<void(ColourLayers&)> more = {}) {
+        ColourLayers in;
+        in.stream = in.container = tags;
+        if (more) more(in);
+        return SourceColorOf(in, layout, "hevc");
+    };
+    const QString sdrPq = QString::fromUtf8("SDR BT.709 из HDR PQ");
+    const QString codes = QString::fromUtf8("коды как есть, под тегами источника");
+    const QString asIsHdr = QString::fromUtf8("как есть, с HDR");
+    const QString asIsTags = QString::fromUtf8("как есть, с его тегами цвета");
+    // the texts of every domain (no compiler warns of a domain without its case)
+    const SourceColor pq = of(RawTags{9, 9, 16, 1, 0}), hlg = of(RawTags{9, 9, 18, 1, 0}), p3 = of(RawTags{9, 12, 16, 1, 0});
+    const SourceColor wide = of(RawTags{9, 9, 2, 1, 0}), wideByMatrix = of(RawTags{9, 12, 1, 1, 0}), log = of(RawTags{9, 9, 9, 1, 0});
+    const SourceColor split = of(RawTags{9, 9, 16, 1, 0}, "422", [](ColourLayers& in) {  // ProRes: the frame header SDR, colr PQ
+        FirstLookColor f;
+        f.how = FirstLook::Decode;
+        f.tags = RawTags{1, 1, 1, 1, 0};
+        in.first = f;
+    });
+    REQUIRE(pq.cls == SourceClass::Pq);
+    REQUIRE(hlg.cls == SourceClass::Hlg);
+    REQUIRE(wide.cls == SourceClass::Wide);
+    REQUIRE(wideByMatrix.cls == SourceClass::Wide);  // BT.2020's matrix under P3 primaries
+    REQUIRE(log.cls == SourceClass::Log);
+    REQUIRE(ProcessStopOf(p3) == ColourStop::OtherGamut);
+    REQUIRE(ProcessStopOf(split) == ColourStop::LayersDiffer);
+    CHECK(ResultColourText(pq, PlanColour{D::SdrFromHdr, ColorTags{1, 1, 1, 1}}) == sdrPq);
+    CHECK(ResultColourText(hlg, PlanColour{D::SdrFromHdr, ColorTags{1, 1, 1, 1}}) == QString::fromUtf8("SDR BT.709 из HDR HLG"));
+    for (const SourceColor* c : {&wide, &wideByMatrix, &log}) {
+        CHECK(ResultColourText(*c, PlanColour{D::Codes, WrittenTags(*c)}) == codes);  // no «BT.2020»: P3 primaries keep theirs
+        CHECK(ResultColourText(*c, PlanColour{D::AsIs, WrittenTags(*c)}) == asIsTags);  // no «HDR» of an SDR grade
+    }
+    for (const SourceColor* c : {&pq, &hlg, &p3}) CHECK(ResultColourText(*c, PlanColour{D::AsIs, WrittenTags(*c)}) == asIsHdr);
+    CHECK(ResultColourText(split, PlanColour{D::AsIs, WrittenTags(split)}) == asIsTags);  // read by its first frame: SDR
+
+    App();
+    const auto d = Dir("outcome_colour");
+    TaskQueue queue;
+    auto stages = [](AppModel& m, const char* on) {  // `on` alone (nullptr: every stage off)
+        for (const char* s : {"depth", "flow", "nr", "fg", "scenes", "upscale"}) m.setStageEnabled(s, false);
+        if (on) m.setStageEnabled(on, true);
+        m.setStageParams("upscale", {{"backend", "bicubic"}});
+        m.refreshPlan();
+    };
+    // PQ, bicubic: SDR BT.709 from HDR, tagged BT.709 with the source's range
+    AppModel model(true);
+    model.openVideo(Q(PqClip(d, "pq.mkv", RawTags{9, 9, 16, 1, 0})));
+    stages(model, "upscale");
+    REQUIRE(model.planError().isEmpty());
+    REQUIRE(model.plan().colour);
+    CHECK(*model.plan().colour == PlanColour{D::SdrFromHdr, ColorTags{1, 1, 1, 1}});
+    ProjectPanel panel(model, queue);
+    panel.refresh();
+    auto* row = panel.findChild<QLabel*>("outColour");
+    auto* name = panel.findChild<QLabel*>("outColourName");
+    REQUIRE(row);
+    REQUIRE(name);
+    CHECK(name->text() == QString::fromUtf8("Цвет"));
+    CHECK_FALSE(row->isHidden());
+    CHECK_FALSE(name->isHidden());
+    CHECK(row->text() == sdrPq);
+    // every stage off: passed through as it is - with no stage there is no encode.as_is note, the row is what says it
+    stages(model, nullptr);
+    panel.refresh();
+    REQUIRE(model.plan().colour);
+    CHECK(model.plan().colour->domain == D::AsIs);
+    CHECK(model.plan().colour->tags == WrittenTags(model.sourceInfo().color));
+    CHECK(row->text() == asIsHdr);
+    CHECK_FALSE(row->isHidden());
+    CHECK_FALSE(name->isHidden());
+    // the scenes alone (a guide, no colour pass): as it is again
+    stages(model, "scenes");
+    panel.refresh();
+    CHECK(model.planError().isEmpty());
+    REQUIRE(model.plan().colour);
+    CHECK(model.plan().colour->domain == D::AsIs);
+    CHECK(row->text() == asIsHdr);
+    CHECK_FALSE(row->isHidden());
+    // review r1 of TC-3: a stage's refusal is no plan error - the plan is built and says the result's colour, so the row stays, as
+    // «Видео» and «Время» do, and `process --plan` prints its `colour:` (NR reads a depth of the stage off made by `process` before TC-2)
+    {
+        const auto guide = model.project().passesRoot / "depth_dlss";
+        {
+            PassWriter w(guide, Manifest::ForPass(PassKind::DepthDlss, 64, 48, FileFormat::Exr));
+            for (int f = 0; f < 2; ++f) w.WriteFrame(f, MakePassImage(PassKind::DepthDlss, 64, 48));
+            w.Finish();
+        }
+        Manifest m = Manifest::Load(guide);
+        m.sourceFormat = "yuv420p10";
+        m.Save(guide);
+        stages(model, "nr");
+        model.setStageParams("nr", {{"backend", "stub"}});
+        model.refreshPlan();
+        panel.refresh();
+        CHECK(model.planError().isEmpty());
+        CHECK(model.planBlocker() ==
+              QString::fromUtf8("Пасс depth_dlss (стадия «Глубина») сделан до учёта цвета HDR-источника: включите эту стадию или удалите пасс"));
+        REQUIRE(model.plan().colour);
+        CHECK(*model.plan().colour == PlanColour{D::SdrFromHdr, ColorTags{1, 1, 1, 1}});
+        CHECK(row->text() == sdrPq);
+        CHECK_FALSE(row->isHidden());
+        CHECK_FALSE(name->isHidden());
+        CHECK(panel.findChild<QLabel*>("outVideo")->text() != QString("—"));
+        bool blockerShown = false;  // the refusal under «Что получится», with the row
+        for (QLabel* l : panel.findChildren<QLabel*>())
+            if (l->text() == model.planBlocker() && !l->isHidden()) blockerShown = true;
+        CHECK(blockerShown);
+        std::filesystem::remove_all(guide);
+    }
+    // P3 PQ in the same panel: bicubic stops it - no plan, the row hidden; with every stage off it is passed through with its HDR
+    model.openVideo(Q(PqClip(d, "p3.mkv", RawTags{9, 12, 16, 1, 0})));
+    stages(model, "upscale");
+    panel.refresh();
+    CHECK_FALSE(model.planError().isEmpty());
+    CHECK_FALSE(model.plan().colour);
+    CHECK(row->isHidden());
+    CHECK(name->isHidden());
+    stages(model, nullptr);
+    panel.refresh();
+    CHECK(model.planError().isEmpty());
+    REQUIRE(model.plan().colour);
+    CHECK(model.plan().colour->domain == D::AsIs);
+    CHECK(row->text() == asIsHdr);
+    CHECK_FALSE(row->isHidden());
+    // an SDR source in the same panel: no colour, the shown row hidden again - with a stage and without
+    model.openVideo(Q(PqClip(d, "sdr.mkv", RawTags{1, 1, 1, 1, 0})));
+    for (const char* on : {"upscale", static_cast<const char*>(nullptr)}) {
+        stages(model, on);
+        panel.refresh();
+        CHECK(model.planError().isEmpty());
+        CHECK_FALSE(model.plan().colour);
+        CHECK(row->isHidden());
+        CHECK(name->isHidden());
+    }
+
+    // wide gamut: its codes with a stage, as it is with its tags without one - and no «HDR» in the row or the notes (ред. №22)
+    AppModel wideModel(true);
+    wideModel.openVideo(Q(PqClip(d, "wide.mkv", RawTags{9, 9, 2, 1, 0})));
+    ProjectPanel widePanel(wideModel, queue);
+    auto* wideRow = widePanel.findChild<QLabel*>("outColour");
+    REQUIRE(wideRow);
+    for (const bool upscale : {true, false}) {
+        stages(wideModel, upscale ? "upscale" : nullptr);
+        widePanel.refresh();
+        REQUIRE(wideModel.planError().isEmpty());
+        REQUIRE(wideModel.plan().colour);
+        CHECK(*wideModel.plan().colour == PlanColour{upscale ? D::Codes : D::AsIs, ColorTags{1, 9, 9, 1}});  // BT.709's curve filled
+        CHECK(wideRow->text() == (upscale ? codes : asIsTags));
+        CHECK_FALSE(wideRow->isHidden());
+        CHECK_FALSE(widePanel.findChild<QLabel*>("outColourName")->isHidden());
+        CHECK_FALSE(wideRow->text().contains(QString::fromUtf8("HDR")));
+        CHECK_FALSE(widePanel.findChild<QLabel*>("outNotes")->text().contains(QString::fromUtf8("HDR")));
+    }
+}
+
+// TASK-0083 (A9): the versions panel marks a version of a stage's pass made from another reading of the source's colour, in TC-2's words -
+// its label against the one the plan's reading gives the passes of the stage's role; the current version too (a stage that is off says it
+// nowhere else). No mark for a folder of the user's (no stage), another layout or turn, an SDR source and a stopped one
+TEST_CASE("The versions panel marks passes made before HDR was read", "[app][hdr]") {
+    const QString hdr = QString::fromUtf8("сделан до учёта цвета HDR-источника");
+    const QString before = QString::fromUtf8("сделан до учёта цвета источника");
+    const QString other = QString::fromUtf8("сделан при другом чтении цвета источника");
+    const QString unlabelled = QString::fromUtf8("без метки цвета источника");
+    // the rule
+    CHECK(VersionColourText("yuv420p10", "yuv420p10+c.pq.sdr1") == hdr);  // `process` before TC-2
+    CHECK(VersionColourText("yuv420p10", "yuv420p10+g.hlg.sdr1") == hdr);
+    CHECK(VersionColourText("yuv420p10+r90", "yuv420p10+r90+g.pq.sdr1") == hdr);  // the same turn: a turn is no token
+    CHECK(VersionColourText("yuv420p10", "yuv420p10+c.2020") == before);  // wide gamut, log: not «HDR»
+    CHECK(VersionColourText("yuv420p10", "yuv420p10+g.log") == before);
+    CHECK(VersionColourText("yuv420p10+c.hlg.sdr1", "yuv420p10+c.pq.sdr1") == other);
+    CHECK(VersionColourText("yuv420p10+c.pq.sdr1", "yuv420p10+g.pq.sdr1") == other);  // the other role
+    CHECK(VersionColourText("yuv420p10+c.pq.sdr1", "yuv420p10+c.2020") == other);
+    CHECK(VersionColourText("", "yuv420p10+c.pq.sdr1") == unlabelled);  // an earlier standalone command's, imported
+    CHECK(VersionColourText("", "yuv420p10+g.2020") == unlabelled);
+    CHECK(VersionColourText("yuv420p10+c.pq.sdr1", "yuv420p10+c.pq.sdr1").isEmpty());
+    CHECK(VersionColourText("yuv420p", "yuv420p10+c.pq.sdr1").isEmpty());  // another layout: another source
+    CHECK(VersionColourText("yuv444p10+c.hlg.sdr1", "yuv420p10+c.pq.sdr1").isEmpty());
+    CHECK(VersionColourText("yuv420p10+r90", "yuv420p10+c.pq.sdr1").isEmpty());  // another turn: it says itself
+    CHECK(VersionColourText("yuv420p10", "yuv420p10+r90+c.pq.sdr1").isEmpty());
+    for (const char* made : {"", "yuv420p", "yuv420p10", "yuv420p10+c.pq.sdr1"}) CHECK(VersionColourText(made, "").isEmpty());  // SDR, a stop
+
+    // a project of each source over the same passes, every stage off
+    App();
+    const auto d = Dir("versions_colour");
+    auto stateOf = [](const std::map<std::pair<QString, bool>, QLabel*>& states, const char* pass, bool current) {
+        const auto it = states.find({HumanSourceName(pass), current});
+        return it == states.end() ? QString("(no row)") : it->second->text();
+    };
+    auto toneOf = [](const std::map<std::pair<QString, bool>, QLabel*>& states, const char* pass, bool current) {
+        const auto it = states.find({HumanSourceName(pass), current});
+        return it == states.end() ? QString("(no row)") : it->second->property("role").toString();
+    };
+    const QString now = QString::fromUtf8("текущая"), previous = QString::fromUtf8("предыдущая"), sep = QString::fromUtf8(" · ");
+    TaskQueue queue;
+
+    // PQ: the labels of the two roles, a mark for each version made otherwise
+    AppModel pq(true);
+    OpenVersionsProject(pq, d, "pq", RawTags{9, 9, 16, 1, 0});
+    CHECK(pq.colourLabel() == "yuv420p10+c.pq.sdr1");
+    CHECK(pq.guideLabel() == "yuv420p10+g.pq.sdr1");
+    {
+        ProjectPanel panel(pq, queue);
+        panel.refresh();
+        const auto states = VersionStates(panel);
+        CHECK(states.size() == 9);
+        CHECK(stateOf(states, "color_sr", true) == now + sep + hdr);  // the stage off: said here only
+        CHECK(toneOf(states, "color_sr", true) == "warn");
+        CHECK(stateOf(states, "color_sr", false) == previous);
+        CHECK(stateOf(states, "color_nr", true) == now);
+        CHECK(toneOf(states, "color_nr", true) == "muted");  // unmarked: as before TC-3
+        CHECK(stateOf(states, "color_nr", false) == previous + sep + hdr);
+        CHECK(toneOf(states, "color_nr", false) == "muted");  // a marked previous version: the stage does not read it
+        CHECK(stateOf(states, "depth_dlss", true) == now + sep + other);  // the guides' reading, not the colour stages'
+        CHECK(toneOf(states, "depth_dlss", true) == "warn");
+        CHECK(stateOf(states, "depth_dlss", false) == previous);
+        CHECK(stateOf(states, "mv_dlss", true) == now + sep + hdr);
+        CHECK(stateOf(states, "color_fg", true) == now + sep + unlabelled);
+        CHECK(stateOf(states, "my_pass", true) == now);
+        CHECK(toneOf(states, "my_pass", true) == "muted");
+    }
+    // upscale on: its current version is replaced, and the mark stays - the longest state; a marked state wraps by words, the others
+    // keep one line (that it fits the panel at its least width, 900 px, is measured with the system's fonts: the next TEST_CASE)
+    pq.setStageEnabled("upscale", true);
+    pq.setStageParams("upscale", {{"backend", "bicubic"}});
+    pq.refreshPlan();
+    REQUIRE(pq.planError().isEmpty());
+    {
+        ProjectPanel panel(pq, queue);
+        panel.refresh();
+        const auto states = VersionStates(panel);
+        CHECK(stateOf(states, "color_sr", true) == now + QString::fromUtf8(" · будет заменена") + sep + hdr);
+        CHECK(toneOf(states, "color_sr", true) == "warn");
+        CHECK(states.size() == 9);
+        for (const auto& [key, label] : states) {
+            const bool marked = label->text().contains(QString::fromUtf8("сделан")) || label->text().contains(QString::fromUtf8("метки"));
+            CHECK(label->wordWrap() == marked);
+        }
+    }
+    // the same model on a project of those passes whose video is missing: no probe, no labels (nor their hash) - the versions are listed
+    // unmarked (a plan failing after the probe keeps the labels: review r2 below)
+    {
+        Project p = Project::Create(d / "missing.mkv", d / "pq_passes");
+        p.Save(d / "missing.dlssvid.json");
+        REQUIRE_FALSE(pq.labelsHash().empty());  // the PQ project's, as it was
+        pq.openProject(Q(d / "missing.dlssvid.json"));
+        pq.refreshPlan();
+        CHECK_FALSE(pq.planError().isEmpty());
+        CHECK(pq.colourLabel().empty());
+        CHECK(pq.guideLabel().empty());
+        CHECK(pq.labelsHash().empty());
+        ProjectPanel panel(pq, queue);
+        panel.refresh();
+        const auto states = VersionStates(panel);
+        CHECK(states.size() == 9);
+        for (const auto& [key, label] : states) CHECK_FALSE(label->text().contains(QString::fromUtf8("сделан")));
+    }
+    // review r1 of TC-3: the versions of another file at the source's path (their hash; the stage card says «другой исходник») are not
+    // marked - those of this file are, as those that record no hash above
+    {
+        auto rehash = [&](const std::string& hash) {
+            for (const auto& v : ListPassVersions(d / "pq_passes")) {
+                Manifest m = Manifest::Load(v.dir);
+                m.sourceHash = hash;
+                m.Save(v.dir);
+            }
+        };
+        AppModel model(true);
+        model.openProject(Q(d / "pq.dlssvid.json"));
+        model.refreshPlan();
+        REQUIRE(model.planError().isEmpty());
+        REQUIRE_FALSE(model.plan().sourceHash.empty());
+        REQUIRE(model.colourLabel() == "yuv420p10+c.pq.sdr1");
+        CHECK(model.labelsHash() == model.plan().sourceHash);  // the labels' hash: the plan's
+        rehash("sha256:" + std::string(64, 'e'));
+        for (const auto& v : ListPassVersions(d / "pq_passes")) CHECK(v.sourceHash == "sha256:" + std::string(64, 'e'));
+        {
+            ProjectPanel panel(model, queue);
+            panel.refresh();
+            const auto states = VersionStates(panel);
+            CHECK(states.size() == 9);
+            CHECK(stateOf(states, "color_sr", true) == now);
+            CHECK(toneOf(states, "color_sr", true) == "muted");
+            CHECK(stateOf(states, "color_nr", false) == previous);
+            CHECK(stateOf(states, "depth_dlss", true) == now);
+            CHECK(stateOf(states, "color_fg", true) == now);
+            for (const auto& [key, label] : states) {
+                CHECK_FALSE(label->text().contains(QString::fromUtf8("сделан")));
+                CHECK_FALSE(label->text().contains(QString::fromUtf8("метки")));
+            }
+        }
+        rehash(model.plan().sourceHash);  // this file's: marked as without a hash
+        {
+            ProjectPanel panel(model, queue);
+            panel.refresh();
+            const auto states = VersionStates(panel);
+            CHECK(stateOf(states, "color_sr", true) == now + sep + hdr);
+            CHECK(toneOf(states, "color_sr", true) == "warn");
+            CHECK(stateOf(states, "color_nr", false) == previous + sep + hdr);
+            CHECK(stateOf(states, "depth_dlss", true) == now + sep + other);
+            CHECK(stateOf(states, "color_fg", true) == now + sep + unlabelled);
+        }
+        // review r2 of TC-3: a plan that fails after the probe - a result in a container without colour tags (every stage off), a
+        // parameter the schema refuses - has no hash of its own and keeps the labels: the hash they were read with tells the versions of
+        // another file apart all the same, and those of this file are marked
+        const std::string mine = model.plan().sourceHash;
+        {
+            Project p = Project::Load(d / "pq.dlssvid.json");
+            p.resultVideo = d / "pq_result.avi";
+            p.Save(d / "pq_avi.dlssvid.json");
+        }
+        AppModel avi(true);
+        avi.openProject(Q(d / "pq_avi.dlssvid.json"));
+        avi.refreshPlan();
+        CHECK(avi.colourStopSaidKind() == ColourStop::NoContainerTags);
+        model.setStageEnabled("nr", true);
+        model.setStageParams("nr", nlohmann::json{{"backend", "stub"}, {"intensity", 9}});
+        model.refreshPlan();
+        CHECK(model.planError().contains("nr.intensity"));
+        for (AppModel* failed : {&avi, &model}) {
+            INFO((failed == &avi ? "avi" : "nr.intensity"));
+            CHECK_FALSE(failed->planError().isEmpty());
+            CHECK(failed->plan().sourceHash.empty());  // the plan's own: none
+            CHECK(failed->colourLabel() == "yuv420p10+c.pq.sdr1");
+            CHECK(failed->guideLabel() == "yuv420p10+g.pq.sdr1");
+            CHECK(failed->labelsHash() == mine);
+            rehash("sha256:" + std::string(64, 'e'));
+            {
+                ProjectPanel panel(*failed, queue);
+                panel.refresh();
+                const auto states = VersionStates(panel);
+                CHECK(states.size() == 9);
+                CHECK(stateOf(states, "color_sr", true) == now);
+                CHECK(toneOf(states, "color_sr", true) == "muted");
+                CHECK(stateOf(states, "color_nr", false) == previous);
+                CHECK(stateOf(states, "depth_dlss", true) == now);
+                for (const auto& [key, label] : states) {
+                    CHECK_FALSE(label->text().contains(QString::fromUtf8("сделан")));
+                    CHECK_FALSE(label->text().contains(QString::fromUtf8("метки")));
+                }
+            }
+            rehash(mine);
+            {
+                ProjectPanel panel(*failed, queue);
+                panel.refresh();
+                const auto states = VersionStates(panel);
+                CHECK(stateOf(states, "color_sr", true) == now + sep + hdr);
+                CHECK(toneOf(states, "color_sr", true) == "warn");
+                CHECK(stateOf(states, "color_nr", false) == previous + sep + hdr);
+                CHECK(stateOf(states, "depth_dlss", true) == now + sep + other);
+                CHECK(stateOf(states, "color_fg", true) == now + sep + unlabelled);
+            }
+        }
+        rehash("");
+    }
+    // review r1 of TC-3: a restore - «Вернуть» on the version `process` made before TC-2, its run of the stage in the history under the
+    // fingerprint the plan wants: the card is «вернётся версия …» (tone ok), the current version is marked - never «совпадает» with it
+    {
+        const auto root = d / "restore_passes";
+        Project p = Project::Create(PqClip(d, "restore.mkv", RawTags{9, 9, 16, 1, 0}), root);
+        for (auto& st : p.stages) {
+            st.enabled = st.name == "upscale";
+            if (st.name == "upscale") st.params["backend"] = "bicubic";
+        }
+        p.resultVideo = d / "restore_result.mkv";
+        p.codec = "ffv1";
+        p.Save(d / "restore.dlssvid.json");
+        auto upscaleOf = [](const AppModel& model) -> const StageDecision* {
+            for (const auto& s : model.plan().stages)
+                if (s.name == "upscale") return &s;
+            return nullptr;
+        };
+        std::string fp, hash;
+        {
+            AppModel model(true);
+            model.openProject(Q(d / "restore.dlssvid.json"));
+            model.refreshPlan();
+            REQUIRE(model.planError().isEmpty());
+            REQUIRE(upscaleOf(model));
+            REQUIRE(upscaleOf(model)->sourceFormat == "yuv420p10+c.pq.sdr1");
+            fp = upscaleOf(model)->fingerprint;
+            hash = model.plan().sourceHash;
+        }
+        auto signed_ = [&](const char* label, const std::string& fingerprint) {
+            WriteLabelledPass(root / "color_sr", PassKind::ColorSr, label);
+            Manifest m = Manifest::Load(root / "color_sr");
+            m.fingerprint = fingerprint;
+            m.sourceHash = hash;
+            m.Save(root / "color_sr");
+        };
+        signed_("yuv420p10+c.pq.sdr1", fp);  // TC-2's run of the stage
+        REQUIRE(RetirePassVersion(root, "color_sr"));
+        signed_("yuv420p10", "sha256:" + std::string(64, 'a'));  // brought back by «Вернуть»
+        AppModel model(true);
+        model.openProject(Q(d / "restore.dlssvid.json"));
+        model.refreshPlan();
+        REQUIRE(model.planError().isEmpty());
+        REQUIRE(upscaleOf(model));
+        REQUIRE(upscaleOf(model)->action == "restore");
+        const AppModel::StageCardState card = model.cardState("upscale");
+        REQUIRE(card.tone == "ok");
+        REQUIRE(card.state == QString::fromUtf8("вернётся версия ") + VersionLabel(upscaleOf(model)->version));
+        ProjectPanel panel(model, queue);
+        panel.refresh();
+        const auto states = VersionStates(panel);
+        CHECK(states.size() == 2);
+        CHECK(stateOf(states, "color_sr", true) == now + sep + card.state + sep + hdr);
+        CHECK_FALSE(stateOf(states, "color_sr", true).contains(QString::fromUtf8("совпадает")));
+        CHECK(toneOf(states, "color_sr", true) == "warn");
+        CHECK(stateOf(states, "color_sr", false) == previous);  // the version the run brings back: this reading's
+        CHECK(toneOf(states, "color_sr", false) == "muted");
+    }
+    // review r2 of TC-3: the other way a card «ok» meets a marked current version - depth decides by its last pass (depth_dlss of this
+    // reading, reused) while its first one is of before TC-2 (a depth_raw brought back by «Вернуть»): «текущая · <mark>», warned, with
+    // neither «совпадает» nor the card's «переиспользуется»; the reused depth_dlss «совпадает» as before
+    {
+        const auto root = d / "reuse_passes";
+        Project p = Project::Create(PqClip(d, "reuse.mkv", RawTags{9, 9, 16, 1, 0}), root);
+        for (auto& st : p.stages) {
+            st.enabled = st.name == "depth";
+            if (st.name == "depth") st.params["backend"] = "stub";
+        }
+        p.resultVideo = d / "reuse_result.mkv";
+        p.codec = "ffv1";
+        p.Save(d / "reuse.dlssvid.json");
+        auto depthOf = [](const AppModel& model) -> const StageDecision* {
+            for (const auto& s : model.plan().stages)
+                if (s.name == "depth") return &s;
+            return nullptr;
+        };
+        std::string fp, hash;
+        {
+            AppModel model(true);
+            model.openProject(Q(d / "reuse.dlssvid.json"));
+            model.refreshPlan();
+            REQUIRE(model.planError().isEmpty());
+            REQUIRE(depthOf(model));
+            REQUIRE(depthOf(model)->outputs.back() == "depth_dlss");  // the stage decides by this pass alone
+            REQUIRE(depthOf(model)->sourceFormat == "yuv420p10+g.pq.sdr1");
+            fp = depthOf(model)->fingerprint;
+            hash = model.plan().sourceHash;
+        }
+        auto signed_ = [&](const char* name, PassKind kind, const char* label, const std::string& fingerprint) {
+            WriteLabelledPass(root / name, kind, label);
+            Manifest m = Manifest::Load(root / name);
+            m.fingerprint = fingerprint;
+            m.sourceHash = hash;
+            m.Save(root / name);
+        };
+        signed_("depth_raw", PassKind::DepthRaw, "yuv420p10", "sha256:" + std::string(64, 'b'));  // `process` before TC-2, brought back
+        signed_("depth_dlss", PassKind::DepthDlss, "yuv420p10+g.pq.sdr1", fp);                    // TC-2's run of the stage
+        AppModel model(true);
+        model.openProject(Q(d / "reuse.dlssvid.json"));
+        model.refreshPlan();
+        REQUIRE(model.planError().isEmpty());
+        REQUIRE(depthOf(model));
+        REQUIRE(depthOf(model)->action == "reuse");
+        const AppModel::StageCardState card = model.cardState("depth");
+        REQUIRE(card.tone == "ok");
+        REQUIRE(card.state == QString::fromUtf8("переиспользуется"));
+        ProjectPanel panel(model, queue);
+        panel.refresh();
+        const auto states = VersionStates(panel);
+        CHECK(states.size() == 2);
+        CHECK(stateOf(states, "depth_raw", true) == now + sep + hdr);
+        CHECK_FALSE(stateOf(states, "depth_raw", true).contains(QString::fromUtf8("совпадает")));
+        CHECK(toneOf(states, "depth_raw", true) == "warn");
+        CHECK(stateOf(states, "depth_dlss", true) == now + QString::fromUtf8(" · совпадает"));
+        CHECK(toneOf(states, "depth_dlss", true) == "ok");
+    }
+
+    // wide gamut: the same versions said without «HDR»
+    AppModel wide(true);
+    OpenVersionsProject(wide, d, "wide", RawTags{9, 9, 2, 1, 0});
+    CHECK(wide.colourLabel() == "yuv420p10+c.2020");
+    CHECK(wide.guideLabel() == "yuv420p10+g.2020");
+    {
+        ProjectPanel panel(wide, queue);
+        panel.refresh();
+        const auto states = VersionStates(panel);
+        CHECK(states.size() == 9);
+        CHECK(stateOf(states, "color_sr", true) == now + sep + before);
+        CHECK(stateOf(states, "color_sr", false) == previous + sep + other);
+        CHECK(toneOf(states, "color_sr", true) == "warn");
+        CHECK(toneOf(states, "color_sr", false) == "muted");  // a marked previous version: the stage does not read it
+        CHECK(stateOf(states, "mv_dlss", true) == now + sep + before);
+        for (const auto& [key, label] : states) CHECK_FALSE(label->text().contains(QString::fromUtf8("HDR")));
+    }
+
+    // an SDR source and a P3 master (stopped): nothing reads them by a colour token - no version is marked
+    for (const auto& [name, tags] : {std::pair<std::string, RawTags>{"sdr", RawTags{1, 1, 1, 1, 0}}, {"p3", RawTags{9, 12, 16, 1, 0}}}) {
+        INFO(name);
+        AppModel model(true);
+        OpenVersionsProject(model, d, name, tags);
+        CHECK(model.colourLabel().empty());
+        CHECK(model.guideLabel().empty());
+        ProjectPanel panel(model, queue);
+        panel.refresh();
+        const auto states = VersionStates(panel);
+        CHECK(states.size() == 9);
+        for (const auto& [key, label] : states) {
+            CHECK_FALSE(label->text().contains(QString::fromUtf8("сделан")));
+            CHECK_FALSE(label->text().contains(QString::fromUtf8("метки")));
+            CHECK_FALSE(label->wordWrap());  // the grid as before TC-3
+        }
+    }
+}
+
+// TASK-0083 (A9, R11): the versions card fits the project panel at its least width (900 px) under the app's theme with its longest state -
+// A9's PQ project with upscale on, «текущая · будет заменена · сделан до учёта цвета HDR-источника»: its least width (a marked state on
+// one line made it 998 px) from its place in the content up to the content's right margin is within the viewport (review r2 of TC-3: not
+// the card's right edge - the content takes the width of its widest card, which the versions card then fills; nor its least width against
+// its own width - the scroll area widens its content to that); a marked state wraps within its cell and is shown whole, the others keep
+// one line. Measured with the system's fonts: ctest runs it as app.real_fonts on the windows platform (tests/CMakeLists.txt) - on the
+// offscreen one every glyph is a box as wide as the font's pixel size (the card asked for 1096 px of 886). Its only tag is the hidden one.
+TEST_CASE("The versions panel's marked states fit 900 px with the system's fonts", "[.real-fonts]") {
+    App();
+    INFO("platform " << QGuiApplication::platformName().toStdString() << ": the widths of text need a font database (QT_QPA_PLATFORM=windows)");
+    REQUIRE_FALSE(QFontInfo(QApplication::font()).family().isEmpty());
+    ApplyTheme(App());  // the app's look, whichever [.real-fonts] case runs first in the process
+    const auto d = Dir("versions_fit");
+    AppModel pq(true);
+    OpenVersionsProject(pq, d, "pq", RawTags{9, 9, 16, 1, 0});
+    pq.setStageEnabled("upscale", true);
+    pq.setStageParams("upscale", {{"backend", "bicubic"}});
+    pq.refreshPlan();
+    REQUIRE(pq.planError().isEmpty());
+    TaskQueue queue;
+    // laid out off screen as a child of a hidden window: it takes the size it is given (as the stage cards' fit below)
+    QWidget host;
+    host.setAttribute(Qt::WA_DontShowOnScreen);
+    auto& panel = *new ProjectPanel(pq, queue, &host);
+    panel.setGeometry(0, 0, 900, 700);
+    host.show();
+    panel.refresh();
+    for (int i = 0; i < 8; ++i) QApplication::processEvents();  // the wrapped rows get their height for the width on later passes
+    REQUIRE(panel.size() == QSize(900, 700));
+    const auto states = VersionStates(panel);
+    REQUIRE(states.size() == 9);
+    const auto longest = states.find({HumanSourceName("color_sr"), true});
+    REQUIRE(longest != states.end());
+    CHECK(longest->second->text() == QString::fromUtf8("текущая · будет заменена · сделан до учёта цвета HDR-источника"));
+    QWidget* card = longest->second->parentWidget()->parentWidget();
+    REQUIRE(card);
+    QScrollArea* area = nullptr;
+    for (QWidget* w = card; w && !area; w = w->parentWidget()) area = qobject_cast<QScrollArea*>(w);
+    REQUIRE(area);
+    REQUIRE(area->widget());
+    REQUIRE(area->widget()->layout());
+    const int from = card->mapTo(area->widget(), QPoint(0, 0)).x(), margin = area->widget()->layout()->contentsMargins().right();
+    INFO("the versions card at x " << from << ": least width " << card->minimumSizeHint().width() << ", viewport " << area->viewport()->width());
+    CHECK(from + card->minimumSizeHint().width() + margin <= area->viewport()->width());
+    for (const auto& [key, label] : states) {
+        INFO("«" << label->text().toStdString() << "» " << label->width() << " x " << label->height());
+        const bool marked = label->text().contains(QString::fromUtf8("сделан")) || label->text().contains(QString::fromUtf8("метки"));
+        CHECK(label->wordWrap() == marked);
+        CHECK(label->mapTo(card, QPoint(label->width(), 0)).x() <= card->width());
+        CHECK(label->width() >= label->minimumSizeHint().width());
+        CHECK(label->height() >= (marked ? label->heightForWidth(label->width()) : label->sizeHint().height()));
+    }
 }
 
 TEST_CASE("The encode card names the reason a plan was refused: a container without colour tags, a Dolby Vision IPT base", "[app][hdr]") {

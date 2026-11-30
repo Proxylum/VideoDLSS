@@ -223,7 +223,8 @@ public:
         // the container's guess of the rate may differ, the indices must not). {0, 1} = the stream's.
         Rational indexRate{0, 1};
         // TASK-0078: a look at the first frame (or packet) for the colour where the tags hint at HDR (NeedsFirstLook, cached per file:
-        // FirstLookCached). Off for a reader that needs no colour - the result check, the thumbnails.
+        // FirstLookCached). Off for a reader that needs no colour - the result check, a thumbnail's frames (their colour is
+        // RecentPreviews::Make's probe's, TC-3).
         bool colorProbe = true;
         // TASK-0082 (review r2 of TC-2): with colorProbe off, the look already cached for the file (FirstLookIfCached) is taken - a reader
         // of frames whose colour is a probe's (the viewport: FrameStore::ProbeSourceLook of the source and the result before the sources

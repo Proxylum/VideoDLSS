@@ -132,6 +132,14 @@ QString GuideOfNote(const PlanNote& n, QString* stage) {
     *stage = StageName(owner);
     return Q(pass);
 }
+
+// TASK-0083 (TC-3): whether a colour token reads SDR from HDR - "c.pq.sdr1", "g.hlg.sdr1": the domain after the role is pq or hlg
+// (ColourReadingChangeText, VersionColourText)
+bool HdrToken(std::string_view t) {
+    if (t.size() < 2) return false;
+    const std::string_view domain = t.substr(2, t.find('.', 2) - 2);
+    return domain == "pq" || domain == "hlg";
+}
 }  // namespace
 
 QString ColourNoteText(const SourceColor& c, const ColourNote& n) {
@@ -281,12 +289,26 @@ QString PlanNoteText(const SourceColor& c, const PlanNote& n) {
 QString ColourReadingChangeText(std::string_view was, std::string_view now) {
     const SourceFormatParts a = ParseSourceFormat(was), b = ParseSourceFormat(now);
     if (a.layout != b.layout || !(a.orientation == b.orientation) || a.colour == b.colour) return QString();
-    auto hdr = [](std::string_view t) {  // "c.pq.sdr1", "g.hlg.sdr1": the domain after the role
-        if (t.size() < 2) return false;
-        const std::string_view domain = t.substr(2, t.find('.', 2) - 2);
-        return domain == "pq" || domain == "hlg";
-    };
-    return hdr(a.colour) || hdr(b.colour) ? Tr("изменилось чтение цвета HDR-источника") : Tr("изменилось чтение цвета источника");
+    return HdrToken(a.colour) || HdrToken(b.colour) ? Tr("изменилось чтение цвета HDR-источника") : Tr("изменилось чтение цвета источника");
+}
+
+QString ResultColourText(const SourceColor& c, const PlanColour& result) {
+    switch (result.domain) {  // no default: A8 holds every domain (no compiler warns of a missing case)
+        case PlanColour::Domain::SdrFromHdr: return Tr("SDR BT.709 из %1").arg(HdrFromText(c));
+        case PlanColour::Domain::Codes: return Tr("коды как есть, под тегами источника");
+        case PlanColour::Domain::AsIs: return AsItIsText(c);
+    }
+    return QString();
+}
+
+QString VersionColourText(std::string_view made, std::string_view want) {
+    if (want.empty()) return QString();  // an SDR source, a stopped one: nothing reads it by a colour token now
+    if (made.empty()) return Tr("без метки цвета источника");  // an earlier standalone command's, imported
+    const SourceFormatParts a = ParseSourceFormat(made), b = ParseSourceFormat(want);
+    if (a.layout != b.layout || !(a.orientation == b.orientation) || a.colour == b.colour) return QString();
+    if (a.colour.empty())  // the label of `process` before TC-2: HDR by the reading now only, as CheckInputsColour says it
+        return HdrToken(b.colour) ? Tr("сделан до учёта цвета HDR-источника") : Tr("сделан до учёта цвета источника");
+    return Tr("сделан при другом чтении цвета источника");
 }
 
 QString SourceColourText(const SourceColor& c, QString* tip) {

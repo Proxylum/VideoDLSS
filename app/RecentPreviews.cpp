@@ -51,19 +51,42 @@ bool Probe(const QString& file, VideoStreamInfo& out) {
     }
 }
 
-// The first frame that is not a black lead-in (at most a dozen decoded), as an 8-bit RGB QImage - as shown (an anamorphic video stretched
-// to square pixels, TASK-0073).
-QImage FirstFrame(const QString& file, bool* transient = nullptr) {
+// TASK-0083 (HDR step TC-3): how the shown file is read - a probe with its look at the first frame where the tags hint at HDR
+// (VideoDecoder::Probe(): the look cached per file, FirstLookCached), so a thumbnail classifies the file as info and the viewport do;
+// nullopt when it cannot be opened
+std::optional<ColorPlan> ProbeColour(const QString& file) {
+    if (file.isEmpty()) return std::nullopt;
+    try {
+        const VideoDecoder dec(FsPath(file), VideoDecoder::Probe());
+        return ResolveColor(dec.Info());
+    } catch (const std::exception& e) {
+        Log()->debug("recent preview: cannot probe the colour of '{}': {}", file.toStdString(), e.what());
+        return std::nullopt;
+    }
+}
+
+// TASK-0083 (TC-3, tc-plan D28): the reading in the thumbnail's cache key - the guides' token (g.pq.sdr1, g.hlg.sdr1, g.2020, g.log), a
+// stopped source's stop ("stop.other gamut", "stop.layers differ" ...: their reading changed too - P3 by its tag's matrix since TC-2,
+// mixed signalling by its first frame since TC-3); none on the legacy path, whose key stays "v3"
+QString KeyToken(const ColorPlan& plan) {
+    if (plan.legacy) return {};
+    if (!plan.GuideToken().empty()) return QString::fromStdString(plan.GuideToken());
+    const std::string_view stop = ToString(plan.process);
+    return "stop." + QString::fromUtf8(stop.data(), static_cast<qsizetype>(stop.size()));
+}
+
+// The first frame that is not a black lead-in (at most a dozen decoded), as an 8-bit RGB QImage read with `color` - as shown (an
+// anamorphic video stretched to square pixels, TASK-0073).
+QImage FirstFrame(const QString& file, const ColorInfo& color, bool* transient) {
     QImage last;
     PixelAspect sar;
     try {
         VideoDecoder::Options options;
-        // TASK-0078: no look at the first frame - View() of the tags alone: an HDR source's codes as they are (TE), a mixed-signalling one
-        // by its codec parameters, not by its first frame as info and the viewport read it (TC-3)
+        // TASK-0078; TC-3: no look at the first frame here - the frames are read with the colour of Make's probe (its plan's
+        // Thumbnail()), so the cache key and the picture come of one reading and the file is looked at once
         options.colorProbe = false;
         VideoDecoder dec(FsPath(file), options);  // CPU decode: one frame, any GPU stays free for the pipeline (AV1: NVDEC, the only decoder - TASK-0076)
         sar = dec.Info().sar;
-        const ColorInfo color = ResolveColor(dec.Info()).View();
         CpuFrame f;
         for (int i = 0; i < 12 && dec.NextFrame(f); ++i) {
             const PassImage rgb = YuvToRgb(f, color, PixelType::U8);
@@ -119,18 +142,25 @@ QString RecentPreviews::CacheDir() {
 
 void RecentPreviews::SetCacheDir(const QString& dir) { g_cacheDir = dir; }
 
-QString RecentPreviews::CacheFile(const QString& video, const QString& result) {
+QString RecentPreviews::CacheFile(const QString& video, const QString& result, const QString& token) {
     // "v2": the frames as shown (TASK-0072) - a thumbnail made of a turned source's stored frame, and its «1920×1080», are not reused;
-    // "v3": an anamorphic video as shown too (TASK-0073)
-    const QByteArray key =
-        QCryptographicHash::hash(("v3\n" + Stamp(video) + "\n" + (result.isEmpty() ? QString() : Stamp(result))).toUtf8(), QCryptographicHash::Sha1);
+    // "v3": an anamorphic video as shown too (TASK-0073); TC-3: the shown file's colour token after the stamps (KeyToken) - a thumbnail
+    // of an HDR, wide-gamut, log or stopped source made before its reading changed is not reused; an SDR video has none, its key the
+    // "v3" one byte for byte
+    const QByteArray key = QCryptographicHash::hash(
+        ("v3\n" + Stamp(video) + "\n" + (result.isEmpty() ? QString() : Stamp(result)) + (token.isEmpty() ? QString() : "\n" + token)).toUtf8(),
+        QCryptographicHash::Sha1);
     return CacheDir() + "/" + QString::fromLatin1(key.toHex()) + ".png";
 }
 
 RecentPreviews::Preview RecentPreviews::Make(const QString& video, const QString& result) {
-    const QString file = CacheFile(video, result);
+    // TASK-0083 (TC-3): one probe of the shown file (the result when there is one) - its token keys the cache, its Thumbnail() reads the
+    // frame. A file it cannot open neither reads nor writes the cache: with no token it would take the "v3" PNG of another reading.
+    const QString shown = result.isEmpty() ? video : result;
+    const std::optional<ColorPlan> plan = ProbeColour(shown);
+    const QString file = plan ? CacheFile(video, result, KeyToken(*plan)) : QString();
     Preview p;
-    if (QImage cached; cached.load(file)) {
+    if (QImage cached; plan && cached.load(file)) {
         p.image = cached;
         p.meta = cached.text("meta");
         return p;
@@ -138,7 +168,8 @@ RecentPreviews::Preview RecentPreviews::Make(const QString& video, const QString
     VideoStreamInfo src, res;
     if (Probe(video, src)) p.meta = SizeLine(src);
     if (Probe(result, res)) p.meta += (p.meta.isEmpty() ? "" : " → ") + SizeLine(res);
-    const QImage frame = FirstFrame(result.isEmpty() ? video : result, &p.retry);
+    if (!plan) return p;  // no image and no retry: the probe starts no NVDEC (VideoDecoder::Probe), its failure is no transient one
+    const QImage frame = FirstFrame(shown, plan->Thumbnail(), &p.retry);
     if (!frame.isNull()) p.image = Cover(frame, kWidth * kScale, kHeight * kScale);
     if (!p.image.isNull()) {  // the cache holds decoded previews only: an unreadable file is retried next time
         QDir().mkpath(CacheDir());

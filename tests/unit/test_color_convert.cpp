@@ -396,11 +396,16 @@ TEST_CASE("BT.2020 matrix: pure red at 10 bits limited is Y 294, Cb 387, Cr 960 
 // result tags the old ones and no colour token; any other has the roles, tags, pass colours and tokens of its class - the matrix by its
 // tag, not by the height, the primaries and the range as the effective tags say them (WithoutReserved: 0, 3 and unnamed values unsaid) -
 // or its stop, the very one ProcessStopOf gives the source card. ColorInfo is compared whole: a role that converts where it should not
-// (or does not where it should) differs in convert / curve / gamut, not in the matrix.
+// (or does not where it should) differs in convert / curve / gamut, not in the matrix. TC-3 (TASK-0083): a recent project's thumbnail
+// reads as the guides do, a stopped source as the viewport does (its guides' reading is never set: ColorInfo{}, which the SDR reading at
+// 576 lines and other gamuts' codes differ from), and never throws; the result's colour of a plan (PlanColourOf) is none on the legacy
+// path, else the source as it is under the passthrough's tags - with HDR words exactly for PQ / HLG - or with a colour pass SDR from HDR /
+// the codes under the result's tags (a stopped plan has no colour pass: it throws).
 TEST_CASE("ResolveColor: legacy as before, PQ and HLG read SDR from HDR, wide and log codes, stops for other gamut matrices and mixed signalling",
           "[convert][color][hdr][regression]") {
     VideoStreamInfo i;
     int checked = 0, wrong = 0, legacy = 0, fromHdr2020 = 0, fromHdr709 = 0, codes = 0, byTag = 0;
+    int thumbThrew = 0, codesStopApart = 0, gamutStopApart = 0;  // TC-3: Thumbnail() threw; a stop whose View() is not ColorInfo{}
     std::array<int, 7> stopped{};  // by ColourStop
     auto stops = [](auto&& role) {
         try {
@@ -409,6 +414,13 @@ TEST_CASE("ResolveColor: legacy as before, PQ and HLG read SDR from HDR, wide an
             return true;
         }
         return false;
+    };
+    auto thumbnailOf = [](const ColorPlan& p) -> std::optional<ColorInfo> {  // nullopt: it threw
+        try {
+            return p.Thumbnail();
+        } catch (...) {
+            return std::nullopt;
+        }
     };
     for (const uint32_t h : {576u, 1080u})
         for (int range = 0; range <= 2; ++range)
@@ -429,6 +441,8 @@ TEST_CASE("ResolveColor: legacy as before, PQ and HLG read SDR from HDR, wide an
                         const RawTags& e = c.effective;
                         const ColorInfo sdr = ColorInfoFromStream(i);
                         const ColorPlan plan = ResolveColor(i);
+                        const std::optional<ColorInfo> thumb = thumbnailOf(plan);
+                        if (!thumb) ++thumbThrew;
                         bool ok = plan.legacy == c.legacyPath && plan.cls == c.cls && ProcessStopOf(c) == plan.process &&
                                   plan.PassthroughMeta().Empty();  // no HDR records in this grid
                         if (c.legacyPath) {
@@ -439,7 +453,7 @@ TEST_CASE("ResolveColor: legacy as before, PQ and HLG read SDR from HDR, wide an
                                  plan.MeasureDecode() == sdr && plan.Codes() == sdr && plan.ResultEncode() == sdr && plan.EncodeTags() == frozen &&
                                  plan.PassthroughTags() == frozen && plan.ColourPass() == PassColour{"srgb", ""} &&
                                  plan.CodesPass() == PassColour{"srgb", ""} && plan.ColourToken().empty() && plan.GuideToken().empty() &&
-                                 !plan.FromHdr() && plan.why.empty();
+                                 !plan.FromHdr() && plan.why.empty() && thumb == sdr && !PlanColourOf(plan, false) && !PlanColourOf(plan, true);
                         } else {
                             const bool ipt = m == 15, rgb = m == 0 && (t == 16 || t == 18 || p == 9);
                             const ColourStop all = ipt ? ColourStop::DolbyVisionIpt : rgb ? ColourStop::RgbHdr : ColourStop::None;
@@ -458,6 +472,11 @@ TEST_CASE("ResolveColor: legacy as before, PQ and HLG read SDR from HDR, wide an
                                                                                                                                   : ColourStop::None;
                             ok = ok && plan.all == all && plan.process == process && plan.codes == codesStop &&
                                  plan.PassthroughTags() == WrittenTags(c);
+                            // TC-3: no colour pass - the source as it is, whatever its stop; HDR words for PQ / HLG only
+                            const std::optional<PlanColour> asIs = PlanColourOf(plan, false);
+                            ok = ok && asIs == PlanColour{PlanColour::Domain::AsIs, WrittenTags(c)} &&
+                                 PlanColourWords(*asIs).rfind(c.Hdr() ? "the source as it is, with its HDR - " : "the source as it is, with its colour tags - ",
+                                                              0) == 0;
                             if (codesStop != ColourStop::None) {  // nothing reads its codes: the viewport, info and compare keep the SDR reading
                                 ok = ok && plan.View() == sdr && plan.MeasureDecode() == sdr && stops([&] { (void)plan.Codes(); });
                             } else {
@@ -475,7 +494,8 @@ TEST_CASE("ResolveColor: legacy as before, PQ and HLG read SDR from HDR, wide an
                                 ok = ok && !plan.why.empty() && !ToString(process).empty() && stops([&] { (void)plan.Colour(); }) &&
                                      stops([&] { (void)plan.Guide(); }) && stops([&] { (void)plan.ResultEncode(); }) &&
                                      stops([&] { (void)plan.EncodeTags(); }) && plan.ColourToken().empty() && plan.GuideToken().empty() &&
-                                     !plan.FromHdr();
+                                     !plan.FromHdr() && thumb == plan.View() && stops([&] { (void)PlanColourOf(plan, true); });
+                                if (plan.View() != ColorInfo{}) ++(codesStop != ColourStop::None ? codesStopApart : gamutStopApart);
                             } else if (c.Hdr()) {  // SDR BT.709 from HDR: the matrix by the tag, then sdr1 (BT.709 primaries skip the gamut step)
                                 if (primaries == 1) ++fromHdr709;
                                 else ++fromHdr2020;
@@ -486,7 +506,8 @@ TEST_CASE("ResolveColor: legacy as before, PQ and HLG read SDR from HDR, wide an
                                      plan.ResultEncode() == ColorInfo{ColorMatrix::Bt709, r} &&
                                      plan.EncodeTags() == ColorTags{r == ColorRange::Full ? 2 : 1, 1, 1, 1} &&
                                      plan.ColourPass() == PassColour{"srgb", "bt709"} && plan.ColourToken() == "c." + domain &&
-                                     plan.GuideToken() == "g." + domain && plan.FromHdr() && plan.why.empty();
+                                     plan.GuideToken() == "g." + domain && plan.FromHdr() && plan.why.empty() && thumb == toSdr &&
+                                     PlanColourOf(plan, true) == PlanColour{PlanColour::Domain::SdrFromHdr, ColorTags{r == ColorRange::Full ? 2 : 1, 1, 1, 1}};
                             } else {  // wide gamut, log: the codes under the source's tags, no conversion anywhere
                                 ++codes;
                                 const ColorInfo byTagInfo{*matrix, r};
@@ -494,7 +515,8 @@ TEST_CASE("ResolveColor: legacy as before, PQ and HLG read SDR from HDR, wide an
                                 ok = ok && plan.Colour() == byTagInfo && plan.Guide() == byTagInfo && plan.ResultEncode() == byTagInfo &&
                                      plan.EncodeTags() == WrittenTags(c) && plan.ColourPass() == plan.CodesPass() &&
                                      plan.ColourToken() == "c." + domain && plan.GuideToken() == "g." + domain && !plan.FromHdr() &&
-                                     plan.why.empty();
+                                     plan.why.empty() && thumb == byTagInfo &&
+                                     PlanColourOf(plan, true) == PlanColour{PlanColour::Domain::Codes, WrittenTags(c)};
                             }
                         }
                         if (!ok && ++wrong <= 5) {
@@ -511,6 +533,9 @@ TEST_CASE("ResolveColor: legacy as before, PQ and HLG read SDR from HDR, wide an
     CHECK(fromHdr709 > 0);
     CHECK(codes > 0);
     CHECK(byTag > 0);  // 9 / 2 at 576 and at 1080 lines: BT.2020, not the height's BT.601 / BT.709
+    CHECK(thumbThrew == 0);
+    CHECK(codesStopApart > 0);  // a thumbnail of the guides' reading of a stop (ColorInfo{}) would be wrong there: BT.601 at 576 lines ...
+    CHECK(gamutStopApart > 0);  // ... and the codes of another gamut by their matrix's tag
     for (const ColourStop s : {ColourStop::Matrix, ColourStop::DolbyVisionIpt, ColourStop::RgbHdr, ColourStop::OtherGamut}) {
         INFO(ToString(s));
         CHECK(stopped[static_cast<size_t>(s)] > 0);
@@ -545,9 +570,14 @@ TEST_CASE("ResolveColor: legacy as before, PQ and HLG read SDR from HDR, wide an
     CHECK(m.why.find("layers disagree") != std::string::npos);
     CHECK(m.why.find("its processing is not supported") != std::string::npos);
     CHECK(m.View() == ColorInfoFromStream(i));
+    CHECK(m.Thumbnail() == m.View());  // TC-3: by its frames, as the viewport - not as PQ by the codec parameters
     CHECK(m.PassthroughTags().transfer == 1);  // the frames' tags as they are
     CHECK(m.PassthroughMeta().Empty());
     CHECK(m.ColourToken().empty());
+    // TC-3: passed through as it is, under the frames' SDR tags - no HDR words; no colour pass of it
+    REQUIRE(PlanColourOf(m, false) == PlanColour{PlanColour::Domain::AsIs, m.PassthroughTags()});
+    CHECK(PlanColourWords(*PlanColourOf(m, false)) == "the source as it is, with its colour tags - matrix bt709, primaries bt709, transfer bt709, range tv");
+    CHECK_THROWS_AS(PlanColourOf(m, true), ColourUnsupported);
     CHECK_THROWS_AS(RequireColour(m, ColourUse::Process, "process"), ColourUnsupported);
     CHECK_THROWS_AS(RequireColour(m, ColourUse::Codes, "export"), ColourUnsupported);
     CHECK_NOTHROW(RequireColour(m, ColourUse::Passthrough, "process"));
@@ -568,6 +598,9 @@ TEST_CASE("ResolveColor: legacy as before, PQ and HLG read SDR from HDR, wide an
     CHECK(h.codes == ColourStop::None);
     CHECK(h.Colour() == ColorInfo{ColorMatrix::Bt2020, ColorRange::Limited, Convert::HdrToSdr1, Curve::Hlg, Gamut::Bt2020});
     CHECK(h.ColourToken() == "c.hlg.sdr1");
+    CHECK(h.Thumbnail() == h.Colour());  // TC-3: SDR from HLG, as the guides
+    CHECK(PlanColourOf(h, true) == PlanColour{PlanColour::Domain::SdrFromHdr, ColorTags{1, 1, 1, 1}});
+    CHECK(PlanColourOf(h, false) == PlanColour{PlanColour::Domain::AsIs, ColorTags{1, 9, 9, 18}});  // the frame header's HLG passed through
     // an IPT base: refused in every mode, with its kind
     ColourLayers ipt;
     DoviConf p5;
@@ -586,7 +619,7 @@ TEST_CASE("ResolveColor: legacy as before, PQ and HLG read SDR from HDR, wide an
 // TC-2 (TASK-0082): what a processed result is tagged and what its colour passes hold, by domain, as literal values. SDR from HDR is
 // tagged BT.709 with the source's range whatever the source said, its passes srgb / bt709, its codes pq / hlg under the primaries; wide
 // gamut and log keep the tags passthrough writes (WrittenTags: the unsaid ones filled), their passes srgb / log under the primaries; the
-// tokens name the domain; an SDR source has none of it.
+// tokens name the domain; an SDR source has none of it. TC-3: the words `process --plan` says the result's colour in, by domain.
 TEST_CASE("Result passthrough and pass colour of each domain", "[convert][color][hdr]") {
     auto plan = [](const RawTags& tags) {
         VideoStreamInfo i;
@@ -650,6 +683,21 @@ TEST_CASE("Result passthrough and pass colour of each domain", "[convert][color]
     CHECK(sdr.ColourToken().empty());
     CHECK(sdr.GuideToken().empty());
     CHECK_FALSE(sdr.FromHdr());
+    // TC-3 (TASK-0083): the result's colour of each domain in `process --plan`'s words and its JSON's name (every domain: MSVC does not
+    // warn of a case left out); none for SDR
+    CHECK(PlanColourWords(*PlanColourOf(pq, true)) == "SDR BT.709 from HDR - matrix bt709, primaries bt709, transfer bt709, range tv");
+    CHECK(PlanColourWords(*PlanColourOf(pqFull, true)) == "SDR BT.709 from HDR - matrix bt709, primaries bt709, transfer bt709, range pc");
+    CHECK(PlanColourWords(*PlanColourOf(pq, false)) == "the source as it is, with its HDR - matrix bt2020nc, primaries bt2020, transfer smpte2084, range tv");
+    CHECK(PlanColourWords(*PlanColourOf(hlg709, false)) == "the source as it is, with its HDR - matrix bt709, primaries bt709, transfer arib-std-b67, range tv");
+    CHECK(PlanColourWords(*PlanColourOf(wide, true)) ==
+          "the codes as they are, under the source's tags - matrix bt2020nc, primaries bt2020, transfer bt709, range tv");
+    CHECK(PlanColourWords(*PlanColourOf(log, true)) == "the codes as they are, under the source's tags - matrix bt2020nc, primaries bt2020, transfer log100, range pc");
+    CHECK(PlanColourWords(*PlanColourOf(wide, false)) == "the source as it is, with its colour tags - matrix bt2020nc, primaries bt2020, transfer bt709, range tv");
+    CHECK_FALSE(PlanColourOf(sdr, true));
+    CHECK_FALSE(PlanColourOf(sdr, false));
+    std::vector<std::string_view> domains;
+    for (const PlanColour::Domain d : {PlanColour::Domain::SdrFromHdr, PlanColour::Domain::Codes, PlanColour::Domain::AsIs}) domains.push_back(ToString(d));
+    CHECK(domains == std::vector<std::string_view>{"sdr_from_hdr", "codes", "as_is"});
 }
 
 // U23 (TC-2, TASK-0082; tc-plan §4.5, §7.2): what export reads and writes, over the whole grid - class x --dynamic-range x the comfyui

@@ -24,6 +24,15 @@ std::string_view ToString(DynamicRange d) {
     return "";
 }
 
+std::string_view ToString(PlanColour::Domain d) {
+    switch (d) {
+        case PlanColour::Domain::SdrFromHdr: return "sdr_from_hdr";
+        case PlanColour::Domain::Codes: return "codes";
+        case PlanColour::Domain::AsIs: return "as_is";
+    }
+    return "";
+}
+
 namespace {
 
 ColourStop StopOf(ColourRefusal r) {
@@ -217,6 +226,25 @@ ColorPlan ResolveColor(const VideoStreamInfo& info) {
     p.colourToken_ = "c." + domain;
     p.guideToken_ = "g." + domain;
     return p;
+}
+
+std::optional<PlanColour> PlanColourOf(const ColorPlan& plan, bool colourPass) {
+    if (plan.legacy) return std::nullopt;  // an SDR source: nothing said, as before
+    if (!colourPass) return PlanColour{PlanColour::Domain::AsIs, plan.PassthroughTags()};
+    return PlanColour{plan.FromHdr() ? PlanColour::Domain::SdrFromHdr : PlanColour::Domain::Codes, plan.EncodeTags()};
+}
+
+std::string PlanColourWords(const PlanColour& c) {
+    const ColorTags& t = c.tags;
+    std::string words;
+    switch (c.domain) {
+        case PlanColour::Domain::SdrFromHdr: words = "SDR BT.709 from HDR"; break;
+        case PlanColour::Domain::Codes: words = "the codes as they are, under the source's tags"; break;
+        case PlanColour::Domain::AsIs:  // the transfer written is the source's: PQ / HLG exactly when its class is HDR (WrittenTags)
+            words = std::string("the source as it is, with its ") + (t.transfer == 16 || t.transfer == 18 ? "HDR" : "colour tags");
+            break;
+    }
+    return words + " - " + ColourWords(RawTags{t.matrix, t.primaries, t.transfer, t.range, 0});  // ColorTags and RawTags order their fields apart
 }
 
 std::string ClassChangeStopText(const ColorClassChange& ch) {

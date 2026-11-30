@@ -4,8 +4,8 @@
 // Then the colour stages (upscale, nr, fg) on WARP: their passes and previews, what colour pass they read, NR's input curve, the colour
 // token the fg child checks. Then the guides (depth, flow, scenes): the SDR picture they read, the labels of the standalone commands and
 // of `dlssvid scenes` that `process` reuses, the stop at a frame of another class. Then `process` itself: the result's colour and its
-// check back, the labels it reuses and retires passes by, the encode's refusals, the notes of what processing does, the inputs of a
-// stage off, the containers without colour tags. Last `export` and `compare`: an HDR source's codes as they are, SDR from HDR when asked,
+// check back, the labels it reuses and retires passes by, the encode's refusals, the notes of what processing does, the result's colour
+// its plan says (TC-3: `colour:` of --plan), the inputs of a stage off, the containers without colour tags. Last `export` and `compare`: an HDR source's codes as they are, SDR from HDR when asked,
 // a pass folder as it holds, the domain each side of a comparison is read in.
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -1507,6 +1507,154 @@ TEST_CASE("12-bit and 4000-nit PQ get their notes, 1000 nits none; an 8-bit resu
     const std::vector<PlanNote> passedThrough = PlanProcess(nv).warnings;
     CHECK(HasKey(passedThrough, "encode.hdr_8bit"));
     CHECK(HasKey(passedThrough, "encode.tags_filled"));
+}
+
+// I27 (tc-plan §7.3, TASK-0083, HDR step TC-3): the colour the result is written in - in the plan (ProcessPlan::colour), in `process
+// --plan`'s line `colour:` right after `encode:` and in its JSON (FFmpeg's names) - off the SDR path only. A colour pass of PQ is SDR
+// BT.709 from HDR tagged bt709 with the source's range; of wide gamut and log the codes under the source's tags; no colour pass (guides
+// only, every stage off, --passthrough) the source as it is under the tags passthrough writes, in HDR words for PQ only. A stopped source
+// (P3 PQ) passes through as it is, and with a stage on has no plan. No result (--no-encode) and an SDR source say nothing.
+TEST_CASE("process --plan prints colour for a non-legacy source only", "[integration][hdr][process][cli]") {
+    using Domain = PlanColour::Domain;
+    const auto dir = Dir("plan_colour");
+    const auto pq = WriteFlatClip(dir / "pq.mkv", PqFfv1Spec(), FlatPicture{kGrey573, {}});
+    const auto pqFull = WriteFlatClip(dir / "pq_full.mkv", PqFfv1Spec({}, Tags(9, 9, 16, 2)), FlatPicture{kGrey573, {}});
+    const auto p3 = WriteFlatClip(dir / "p3.mkv", PqFfv1Spec({}, Tags(9, 12, 16)), FlatPicture{kGrey573, {}});
+    ClipSpec wideSpec = Small(), logSpec = Small();
+    wideSpec.color = Tags(9, 9, 1);
+    logSpec.color = Tags(9, 9, 9);
+    const auto wide = WriteFlatClip(dir / "wide.mkv", wideSpec, FlatPicture{{600, 400, 700}, {}});
+    const auto logClip = WriteFlatClip(dir / "log.mkv", logSpec, FlatPicture{{600, 400, 700}, {}});
+    const auto sdr = WriteFlatClip(dir / "sdr.mkv", Small("ffv1", "yuv420p"), FlatPicture{{128, 128, 128}, {}});
+
+    auto colourOf = [&](const std::filesystem::path& clip, const char* root, const std::vector<std::string>& on) {
+        return PlanProcess(OnlyStages(clip, dir / root, on)).colour;
+    };
+    CHECK(colourOf(pq, "pq_up", {"upscale"}) == PlanColour{Domain::SdrFromHdr, ColorTags{1, 1, 1, 1}});
+    CHECK(colourOf(pqFull, "full_up", {"upscale"}) == PlanColour{Domain::SdrFromHdr, ColorTags{2, 1, 1, 1}});  // the source's range
+    // no colour pass is no SDR: guides only, every stage off, --passthrough - the source as it is
+    const PlanColour pqAsIs{Domain::AsIs, ColorTags{1, 9, 9, 16}};
+    CHECK(colourOf(pq, "pq_depth", {"depth"}) == pqAsIs);
+    CHECK(colourOf(pq, "pq_off", {}) == pqAsIs);
+    ProcessOptions through = OnlyStages(pq, dir / "pq_through", {"upscale"});
+    through.passthrough = true;
+    CHECK(PlanProcess(through).colour == pqAsIs);
+    CHECK(colourOf(wide, "wide_up", {"upscale"}) == PlanColour{Domain::Codes, ColorTags{1, 9, 9, 1}});
+    CHECK(colourOf(logClip, "log_up", {"upscale"}) == PlanColour{Domain::Codes, ColorTags{1, 9, 9, 9}});
+    CHECK(colourOf(wide, "wide_off", {}) == PlanColour{Domain::AsIs, ColorTags{1, 9, 9, 1}});
+    // P3 PQ: its processing stops - passed through as it is; with a stage on there is no plan
+    CHECK(colourOf(p3, "p3_off", {}) == PlanColour{Domain::AsIs, ColorTags{1, 9, 12, 16}});
+    CHECK_THROWS_AS(PlanProcess(OnlyStages(p3, dir / "p3_up", {"upscale"})), ColourUnsupported);
+    // no result written (with a colour pass and without one), an SDR source: nothing
+    ProcessOptions noEncode = OnlyStages(pq, dir / "pq_noenc", {"upscale"});
+    noEncode.encode = false;
+    CHECK_FALSE(PlanProcess(noEncode).colour);
+    noEncode.stages = OnlyStages(pq, dir / "pq_noenc", {}).stages;
+    CHECK_FALSE(PlanProcess(noEncode).colour);
+    CHECK_FALSE(colourOf(sdr, "sdr_up", {"upscale"}));
+    CHECK_FALSE(colourOf(sdr, "sdr_off", {}));
+    ProcessOptions sdrThrough = OnlyStages(sdr, dir / "sdr_through", {});
+    sdrThrough.passthrough = true;
+    CHECK_FALSE(PlanProcess(sdrThrough).colour);
+
+    // the CLI (--warp: --plan opens a device for the VRAM advice)
+    struct CliPlan {
+        int code = 0;
+        std::vector<std::string> lines;  // its output's lines, without the line ends
+        nlohmann::json json;             // null: none written
+    };
+    auto cli = [&](const std::filesystem::path& clip, const std::string& name, const std::vector<std::string>& extra) {
+        const auto json = dir / (name + ".json");
+        std::vector<std::string> args{"process", "-i", clip.string(), "-o", (dir / (name + ".mkv")).string(), "--passes", (dir / (name + "_passes")).string(),
+                                      "--warp", "--codec", "ffv1", "--plan", "--json", json.string()};
+        args.insert(args.end(), extra.begin(), extra.end());
+        const CliRun r = RunAll(args, dir / (name + ".log"));
+        CliPlan p{r.code, {}, std::filesystem::exists(json) ? ReadJson(json) : nlohmann::json()};
+        for (size_t at = 0; at < r.out.size();) {
+            const size_t end = std::min(r.out.find('\n', at), r.out.size());
+            std::string line = r.out.substr(at, end - at);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            p.lines.push_back(line);
+            at = end + 1;
+        }
+        return p;
+    };
+    auto colourLines = [](const CliPlan& p) {
+        std::vector<std::string> found;
+        for (const std::string& l : p.lines)
+            if (l.rfind("colour:", 0) == 0) found.push_back(l);
+        return found;
+    };
+    auto output = [](const CliPlan& p) {  // what a failed check prints
+        std::string all;
+        for (const std::string& l : p.lines) all += l + "\n";
+        return all;
+    };
+    auto tags = [](const char* m, const char* p, const char* t, const char* r) {
+        return nlohmann::json{{"matrix", m}, {"primaries", p}, {"transfer", t}, {"range", r}};
+    };
+    const std::vector<std::string> upscale{"--stages", "upscale", "--param", "upscale.backend=bicubic"};
+    const std::vector<std::string> depth{"--stages", "depth", "--param", "depth.backend=stub"};
+    const std::vector<std::string> passthrough{"--passthrough"};
+    struct Said {
+        const char* name;
+        std::filesystem::path clip;
+        std::vector<std::string> args;
+        std::string words;  // after "colour: "
+        const char* domain;
+        nlohmann::json tags;
+    };
+    const char* pqHdr = "the source as it is, with its HDR - matrix bt2020nc, primaries bt2020, transfer smpte2084, range tv";
+    const Said said[] = {
+        {"cli_pq_up", pq, upscale, "SDR BT.709 from HDR - matrix bt709, primaries bt709, transfer bt709, range tv", "sdr_from_hdr",
+         tags("bt709", "bt709", "bt709", "tv")},
+        {"cli_full_up", pqFull, upscale, "SDR BT.709 from HDR - matrix bt709, primaries bt709, transfer bt709, range pc", "sdr_from_hdr",
+         tags("bt709", "bt709", "bt709", "pc")},
+        {"cli_pq_depth", pq, depth, pqHdr, "as_is", tags("bt2020nc", "bt2020", "smpte2084", "tv")},
+        {"cli_pq_through", pq, passthrough, pqHdr, "as_is", tags("bt2020nc", "bt2020", "smpte2084", "tv")},
+        {"cli_wide_up", wide, upscale, "the codes as they are, under the source's tags - matrix bt2020nc, primaries bt2020, transfer bt709, range tv",
+         "codes", tags("bt2020nc", "bt2020", "bt709", "tv")},
+        {"cli_log_up", logClip, upscale, "the codes as they are, under the source's tags - matrix bt2020nc, primaries bt2020, transfer log100, range tv",
+         "codes", tags("bt2020nc", "bt2020", "log100", "tv")},
+        {"cli_wide_depth", wide, depth, "the source as it is, with its colour tags - matrix bt2020nc, primaries bt2020, transfer bt709, range tv", "as_is",
+         tags("bt2020nc", "bt2020", "bt709", "tv")},
+        {"cli_p3_through", p3, passthrough, "the source as it is, with its HDR - matrix bt2020nc, primaries smpte432, transfer smpte2084, range tv", "as_is",
+         tags("bt2020nc", "smpte432", "smpte2084", "tv")},
+    };
+    for (const Said& s : said) {
+        INFO(s.name);
+        const CliPlan p = cli(s.clip, s.name, s.args);
+        INFO(output(p));
+        CHECK(p.code == 0);
+        CHECK(colourLines(p) == std::vector<std::string>{"colour: " + s.words});
+        const auto encode = std::find_if(p.lines.begin(), p.lines.end(), [](const std::string& l) { return l.rfind("encode: ffv1", 0) == 0; });
+        REQUIRE(encode != p.lines.end());
+        REQUIRE(encode + 1 != p.lines.end());
+        CHECK(encode[1] == "colour: " + s.words);  // right after the encoder's line
+        REQUIRE(p.json.is_object());
+        CHECK(p.json.value("colour", nlohmann::json()) == nlohmann::json{{"domain", s.domain}, {"tags", s.tags}});
+    }
+    // P3 PQ with a stage on: refused before any plan; no result (--no-encode); an SDR source - no line, no "colour" in the JSON
+    const CliPlan p3Up = cli(p3, "cli_p3_up", upscale);
+    {
+        INFO(output(p3Up));
+        CHECK(p3Up.code != 0);
+        CHECK(std::any_of(p3Up.lines.begin(), p3Up.lines.end(), [](const std::string& l) { return l.find("HDR PQ under primaries smpte432") != std::string::npos; }));
+        CHECK(colourLines(p3Up).empty());
+        CHECK_FALSE(p3Up.json.contains("colour"));
+    }
+    std::vector<std::string> noEncodeArgs = upscale;
+    noEncodeArgs.push_back("--no-encode");
+    for (const auto& [name, clip, args] : {std::tuple{"cli_pq_noenc", pq, noEncodeArgs}, std::tuple{"cli_sdr_up", sdr, upscale}}) {
+        INFO(name);
+        const CliPlan p = cli(clip, name, args);
+        INFO(output(p));
+        CHECK(p.code == 0);
+        CHECK(colourLines(p).empty());
+        REQUIRE(p.json.is_object());
+        CHECK(p.json.contains("encode"));
+        CHECK_FALSE(p.json.contains("colour"));
+    }
 }
 
 // I25 (tc-plan §7.2, question 4 (a), ред. №6): the guides and the scene list of a stage off, read as they are, made before the source's

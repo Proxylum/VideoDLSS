@@ -372,6 +372,9 @@ int CmdProcess(const ProcessCommands::ProcessArgs& a) {
         for (const auto& [k, v] : o.codecOptions) options += (options.empty() ? "" : " ") + k + "=" + v;
         std::printf("encode: %s, bit depth %s, chroma %s, %s, settings note %s, output %s\n", o.codec.c_str(), BitDepthChoiceName(o.outputFormat.bitDepth).c_str(),
                     o.outputFormat.chroma.c_str(), options.empty() ? "no options" : options.c_str(), o.settingsNote ? "on" : "off", PathText(o.output).c_str());
+        // TASK-0083 (TC-3): the colour the result is written in, off the SDR path (`info`'s colour line is the source's); the JSON has it
+        // from ToJson
+        if (plan.colour) std::printf("colour: %s\n", PlanColourWords(*plan.colour).c_str());
         if (!a.json.empty()) {
             nlohmann::json j = plan.ToJson();
             j["encode"] = {{"codec", o.codec},

@@ -365,9 +365,24 @@ NR applies no input transfer (pq, hlg, linear) to frames that are SDR from HDR a
 was asked). Notes in the plan (`process --plan`), the result and the GUI's output card say what processing gives (`convert.to_sdr`:
 «Результат — SDR BT.709 из HDR PQ …»), a PQ source above 1000 nits, 12 bits or more (the EXR half passes keep about 11), a full range
 kept, and - with stages on but no colour pass (guides only, or the colour stages skipped at run time) - that the source is written as
-it is, with its HDR or its colour tags. Passes record the reading in `source.format` (`yuv420p10+c.pq.sdr1`, a guide
-`yuv420p10+g.pq.sdr1`; wide gamut `+c.2020`, log `+c.log`), also those of a standalone stage command: a pass of such a source made by
-an earlier version is recomputed, the old one kept as a version (the stage card: «пересчёт: изменилось чтение цвета HDR-источника»); a
+it is, with its HDR or its colour tags. The plan also says the result's colour on a line of its own: `process --plan` prints
+`colour:` after `encode:` (`SDR BT.709 from HDR - matrix bt709, primaries bt709, transfer bt709, range tv`,
+`the codes as they are, under the source's tags - …`, `the source as it is, with its HDR - …` or `… with its colour tags - …`: the
+tags the encoder is given; its JSON has `colour` - `domain` `sdr_from_hdr` / `codes` / `as_is` and `tags`), the GUI's «Что
+получится» a «Цвет» row («SDR BT.709 из HDR PQ», «коды как есть, под тегами источника», «как есть, с HDR» / «как есть, с его тегами
+цвета»). It is the result's colour - `info`'s `colour:` line is the source's. A source on the SDR (legacy) path has neither, nor
+does a plan that writes no result (`--no-encode`); a file whose layers disagree (SDR frames under HDR codec tags), which `info` calls
+SDR, is off that path: written as it is, it gets both - `the source as it is, with its colour tags - …`, «как есть, с его тегами
+цвета». The row is hidden only when no plan is built (the decode refused, the colour stopped, a parameter or container error); when a
+stage of a built plan refuses to run (the depth or vectors pass of a stage off, below), it stays, as «Видео» and «Время» do, and
+`process --plan` prints `colour:` too. Both are said before the run: when the colour stages are skipped at run time, an HDR source's still say
+SDR BT.709 from HDR, as `convert.to_sdr` does, while the result is written as it is, with its HDR (its notes say so). Passes record
+the reading in `source.format` (`yuv420p10+c.pq.sdr1`, a guide `yuv420p10+g.pq.sdr1`; wide gamut `+c.2020`, log `+c.log`), also
+those of a standalone stage command: a pass of such a source made by an earlier version is recomputed, the old one kept as a version (a
+pass labelled without a colour token - an earlier `process`'s, or an earlier `dlssvid scenes`' scene list, labelled as `process` labels
+it: the stage card «пересчёт: изменилось чтение цвета HDR-источника», the versions panel «предыдущая · сделан до учёта цвета
+HDR-источника»; one of the other earlier standalone stage commands - upscale, nr, fg, depth, flow - or an imported one carries no label:
+«предыдущая · без метки цвета источника»); a
 colour pass of another reading is refused by the stage that reads it ("<pass> was made before HDR and wide-gamut sources were read -
 recompute it", or what it holds against what the source reads as); a depth or vectors pass of a stage off labelled with another
 reading is a plan error, an unlabelled one and a scene list of another reading are noted (they may be the user's own). Frames that
@@ -380,13 +395,19 @@ further in through the video, and so the GUI's NR preview there without `color_s
 the colour the source reads as, without a stop. Still refused before anything is hashed, saying what the source is and that `--passthrough` (the
 GUI's «Обработать · только кодирование», every stage off) writes it as it is: PQ / HLG under other primaries (P3: with HDR results, a
 later version), a matrix the reading has no Y'CbCr for (ICtCp / BT.2020 CL, YCgCo …), a file whose layers disagree (SDR frame headers
-under a PQ `colr`). The viewport and the thumbnails still show an HDR source's codes without the transfer (the files are not
-affected); the codes of an HDR (PQ, HLG), wide-gamut or log source they now read by the matrix of its tag (BT.2020; before by the
-frame height), as `info` does - where its codes are read (PQ / HLG under any primaries, P3 too, wide gamut, log). A source whose codes
-are not read - a matrix the reading has no Y'CbCr for, a Dolby Vision IPT base, RGB HDR, layers that disagree - is read as before:
-the codec parameters' matrix, else by the frame height; layers that disagree are told by the first frame, which the viewport takes
-from the video's probe (the source's and the result's), while a recent project's thumbnail reads by the codec parameters alone
-for now (SDR frame headers under a PQ `colr`: BT.2020).
+under a PQ `colr`). The viewport still shows an HDR source's codes without the transfer (the files are not affected); the codes
+of an HDR (PQ, HLG), wide-gamut or log source it reads by the matrix of its tag (BT.2020; before by the frame height), as `info`
+does - where its codes are read (PQ / HLG under any primaries, P3 too, wide gamut, log). A source whose codes are not read - a matrix
+the reading has no Y'CbCr for, a Dolby Vision IPT base, RGB HDR, layers that disagree - is read as before: the codec parameters'
+matrix, else by the frame height; layers that disagree are told by the first frame, which the viewport takes from the video's probe
+(the source's and the result's). A recent project's thumbnail shows its file as the guide stages read it: HDR PQ / HLG under BT.2020
+or BT.709 primaries as SDR BT.709 from HDR, wide gamut and log as their codes under their tags, and a source whose processing is
+refused (P3, a matrix the reading has no Y'CbCr for, a Dolby Vision IPT base, RGB HDR, layers that disagree) as the viewport shows
+it. The shown file (the result when there is one, else the video) is probed with the first look `info` takes, where it takes one,
+before the PNG cache, so its class is the one `info` says - layers that disagree by the first frame too; that costs an open of the
+file and that look once a session per card, the PNG cached or not. The reading is a part of the cache key: a thumbnail of an HDR,
+wide-gamut, log or refused source that an earlier version cached is made again once, while an SDR video keeps its key and its PNG. A
+file the probe cannot open has no thumbnail, cached or not.
 Passthrough keeps its effective tags - the matrix BT.2020 kept, an unspecified matrix / primaries of PQ / HLG, wide gamut and a log
 curve written as BT.2020 and a missing transfer of wide gamut as BT.709 (MP4 / MOV write `colr` only with all three) - and a PQ / HLG
 source's mastering display, light level
@@ -594,7 +615,7 @@ dlssvid process -i input.mp4 -o result.mp4 --param nr.intensity=1.4 --keep-versi
 dlssvid process --project clip.dlssvid.json --force nr,fg                            :: recompute these stages in place even when their passes match; parameters are validated first
 dlssvid process --project clip.dlssvid.json --no-settings-note                      :: no settings note in the result (by default its comment tag says what made it: dlssvid info result.mp4)
 dlssvid process --project clip.dlssvid.json --stages scenes,depth,flow,upscale --no-encode :: the passes only: the result is not written (the GUI's «Посчитать этапы до улучшения»)
-dlssvid passes list --passes result_passes [--pass color_nr] [--json list.json]       :: every pass: the current version and the previous ones (fingerprint, parameters, size)
+dlssvid passes list --passes result_passes [--pass color_nr] [--json list.json]       :: every pass: the current version and the previous ones (fingerprint, parameters, size; the JSON adds a version's source label, `source_format`, when it holds a colour token)
 dlssvid passes use color_nr 20260922-140200 --passes result_passes                   :: switch a pass (or a whole stage: nr) to a previous version; the current one is kept
 dlssvid passes gc --project clip.dlssvid.json [--keep 2] [--dry-run]                  :: drop old versions beyond the newest N per pass (versions other passes list as inputs stay)
 dlssvid bench -i input.mp4 --frames 30 --json bench.json                              :: ms/frame per stage (ТЗ §9)
@@ -684,7 +705,8 @@ result, `W`), «Только после» and «Сетка 2×2»; one chip per 
 menu of previous versions (`<pass>@<id>`, also valid in `render --layers`); presets «Апскейл ↔ Улучшение» and
 «Исходник ↔ Глубина» live in the «Вид» menu; «Инженерный режим» (`Ctrl+E`) reveals the layer stack and the inspector.
 The project panel (stage 9) shows the source (frame, sound, passes, hash and whether the passes match it), «Что получится»
-(the result's size and rate, the time and disk of what will run, one button «Обработать · N стадий», `Ctrl+Enter`), one
+(the result's size and rate, for a source off the SDR path its colour - «Цвет», «HDR sources» above -, the time and disk of what
+will run, one button «Обработать · N стадий», `Ctrl+Enter`), one
 card per stage with a form built from the stage schema (backend list, scale / multiplier toggles, sliders; the rows in
 groups, the less used ones under a collapsed «Ещё настройки» that names what was changed, ↺ per row and «Сбросить» for
 the card under its title, changed values in accent; the advanced keys in the JSON editor of the engineer mode) and what the plan does
@@ -698,7 +720,12 @@ source's within the codec, and the bitrate, «Авто» — chosen from the res
 `core/io/EncodeDefaults` — or a preset in Mbit/s or a custom value, with the rough file size; the result's extension
 follows the codec: .mp4, .mov for ProRes, .mkv for FFV1) and the pass versions on disk
 («Сравнить» / «Вернуть» / «Удалить» / «Очистить старые»; a version names its values other than the default, the basic
-ones first). The NR card shows every DLSS 5 setting (TASK-0046): style (natural, cinematic, default - the numbers of
+ones first; a version of a stage's pass made from another reading of the colour of a source the stages process off the SDR path - HDR
+PQ / HLG, wide gamut, log - says so after its state: «предыдущая · сделан до учёта цвета HDR-источника» (wide gamut, log: «… цвета
+источника»), «сделан при другом чтении цвета источника», «без метки цвета источника»; the current one too, as a warning (a stage that
+is off does not recompute it) and then never «совпадает» - a restore says the card's «вернётся версия …»; not a version of another
+layout or turn, of another file at the source's path (the stage card's «другой исходник»), a mask or a folder of your own). The NR card shows every
+DLSS 5 setting (TASK-0046): style (natural, cinematic, default - the numbers of
 Visual Enhancer's «Style N»; styles 3..6 and the render preset left the schema after PR-2 measured them: 3..6 = cinematic,
 the preset changed nothing), intensity (our edit strength after the model: 0 = the upscaled frame without the model, no
 DLL needed; 1 = the model's picture; above 1 extrapolates - brighter, possible clipped highlights and noise; the model
