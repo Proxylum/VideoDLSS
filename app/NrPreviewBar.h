@@ -53,7 +53,7 @@ private:
     QLabel* status_;
     QPushButton* cancel_;
     QPushButton* prepare_;
-    QLabel* beforeLabel_;
+    QWidget* beforePair_;  // «До:» and its list: one item of the wrapping row (TASK-0085)
     QComboBox* before_;
     QPushButton* save_;
     QPushButton* hide_;

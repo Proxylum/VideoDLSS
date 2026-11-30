@@ -1,13 +1,13 @@
 #include "SceneCutsView.h"
 
 #include <QApplication>
-#include <QHBoxLayout>
 #include <QLabel>
 #include <QMenu>
 #include <QToolButton>
 #include <QVBoxLayout>
 
 #include "AppModel.h"
+#include "FlowLayout.h"
 #include "SourceNames.h"
 #include "Theme.h"
 #include "passes/ScenesPass.h"
@@ -18,7 +18,7 @@ namespace {
 
 constexpr int kChips = 8;  // chips in a row; the rest in the «ещё N…» menu
 
-void Clear(QHBoxLayout* row) {
+void Clear(QLayout* row) {
     while (QLayoutItem* item = row->takeAt(0)) {
         if (QWidget* w = item->widget()) {  // out of the view now, deleted when the event loop runs (a refresh may come from a signal of it)
             w->hide();
@@ -47,15 +47,13 @@ SceneCutsView::SceneCutsView(AppModel& model, QWidget* parent) : QWidget(parent)
     summary_ = new QLabel(this);
     summary_->setWordWrap(true);
     column->addWidget(summary_);
+    // TASK-0085: the chips wrap within the card's form - on one line eight of them and «ещё N…» made the card 1462 px wide, five
+    // near cuts 1374 px, of the 900 px panel's 866
     chips_ = new QWidget(this);
-    chipRow_ = new QHBoxLayout(chips_);
-    chipRow_->setContentsMargins(0, 0, 0, 0);
-    chipRow_->setSpacing(4);
+    chipRow_ = new FlowLayout(chips_, 4, 4);
     column->addWidget(chips_);
     near_ = new QWidget(this);
-    nearRow_ = new QHBoxLayout(near_);
-    nearRow_->setContentsMargins(0, 0, 0, 0);
-    nearRow_->setSpacing(4);
+    nearRow_ = new FlowLayout(near_, 4, 4);
     column->addWidget(near_);
     change_ = new QLabel(this);
     change_->setWordWrap(true);
@@ -110,7 +108,6 @@ void SceneCutsView::refresh() {
         more->setMenu(menu);
         chipRow_->addWidget(more);
     }
-    chipRow_->addStretch(1);
     chips_->setVisible(!sc.cuts.empty());
     // the highest scores just below the threshold: where a missed cut would be
     if (!sc.off && !sc.nearMisses.empty()) {
@@ -120,7 +117,6 @@ void SceneCutsView::refresh() {
         for (const auto& [f, score] : sc.nearMisses)
             nearRow_->addWidget(Chip(f, at(f) + " · " + QString::number(score, 'f', 2),
                                      tr("кадр %1 · разница %2 при пороге %3 · клик — показать").arg(f).arg(score, 0, 'f', 2).arg(sc.threshold, 0, 'f', 2), near_));
-        nearRow_->addStretch(1);
     }
     near_->setVisible(!sc.off && !sc.nearMisses.empty());
     // a new threshold over the stored scores: what changes below
