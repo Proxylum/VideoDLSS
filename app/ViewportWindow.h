@@ -21,6 +21,7 @@ public:
     ~ViewportWindow() override;
 
     ViewportRenderer& renderer() { return *renderer_; }
+    bool hasRenderer() const { return renderer_ != nullptr; }  // made at the first expose or screenshot
     // Image pixel under a window position (cell-aware). Returns false outside the image.
     bool imageAt(const QPointF& pos, int& cell, float& ix, float& iy) const;
     void fitView();

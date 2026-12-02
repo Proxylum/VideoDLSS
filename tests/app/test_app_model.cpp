@@ -107,6 +107,9 @@
 #include "viewport/ViewportProxy.h"
 #include "DecodeText.h"
 #include "MainWindow.h"
+#include "InspectorPanel.h"
+#include "TimelineWidget.h"
+#include "ViewportWindow.h"
 #include "gpu/D3D12Device.h"
 #include "io/NvdecSupport.h"
 #include "io/VideoEncoder.h"
@@ -12898,4 +12901,62 @@ TEST_CASE("FlowLayout: the least width is the widest shown item, the rest wraps,
     CHECK(nearRow->heightForWidth(60) == 10 + 10 + 20);  // the label's line, then the chip's
     nearRow->setGeometry(QRect(0, 0, 100, 20));
     CHECK(chip->x() == 40);
+}
+
+// TASK-0086: the window's members go before ~QWidget deletes its children, and the model (with the D3D12 device) is a member: at exit
+// the viewport's renderer waited for a device already destroyed - an access violation, which ends this process (a failed run)
+TEST_CASE("MainWindow deleted: its viewport with the renderer and every child that holds the model go while the model and its device stand (regression TASK-0086)",
+          "[app][regression]") {
+    App();
+    const auto d = Dir("window_exit");
+    AutoProxySetting autoProxy(false);
+    ClipSpec spec;
+    spec.frames = 6;
+    spec.width = 48;
+    spec.height = 32;
+    const auto clip = WriteClip(d / "clip.mkv", spec);
+    std::vector<std::string> gone;  // what went, in order (before the window: a case that stops early deletes the window after it)
+    auto window = std::make_unique<MainWindow>(true);
+    window->openPath(Q(clip));
+    AppModel& model = window->modelForTests();
+    REQUIRE(model.hasProject());
+    SettleFrames(model, 0, 0);
+    // the viewport is a QWindow in a window container: no QObject child of the window
+    std::vector<ViewportWindow*> viewports;
+    for (QWindow* w : QGuiApplication::allWindows())
+        if (auto* v = qobject_cast<ViewportWindow*>(w)) viewports.push_back(v);
+    REQUIRE(viewports.size() == 1);
+    ViewportWindow* viewport = viewports.front();
+    // its renderer on the model's device, as the first expose or a screenshot makes it (offscreen: no native window for the swap chain -
+    // the renderer is made before that fails)
+    try {
+        (void)viewport->screenshot();
+    } catch (const std::exception& e) {
+        UNSCOPED_INFO("screenshot: " << e.what());
+    }
+    REQUIRE(viewport->hasRenderer());
+    auto watch = [&gone](QObject* o, const char* name) {
+        INFO(name);
+        REQUIRE(o);
+        QObject::connect(o, &QObject::destroyed, [&gone, name] { gone.emplace_back(name); });
+    };
+    watch(viewport, "viewport");
+    watch(window->findChild<dlssvid::StartPage*>(), "start page");  // wingdi.h has a StartPage too
+    watch(window->findChild<CompareBar*>(), "compare bar");
+    watch(window->findChild<ResultBar*>(), "result bar");
+    watch(window->findChild<TimelineWidget*>(), "timeline");
+    watch(window->findChild<ProjectPanel*>(), "project panel");
+    watch(window->findChild<InspectorPanel*>(), "inspector");
+    watch(window->findChild<PreviewRunner*>(), "preview runner");
+    ProjectTasks* projectTasks = nullptr;  // no Q_OBJECT: no findChild
+    for (QObject* o : window->children())
+        if (auto* p = dynamic_cast<ProjectTasks*>(o)) projectTasks = p;
+    watch(projectTasks, "project tasks");
+    watch(&model, "model");
+    window.reset();
+    std::string order;
+    for (const auto& name : gone) order += (order.empty() ? "" : ", ") + name;
+    INFO("gone: " << order);
+    REQUIRE(gone.size() == 10);
+    CHECK(gone.back() == "model");
 }

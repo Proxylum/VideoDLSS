@@ -184,6 +184,18 @@ MainWindow::MainWindow(bool warp, QWidget* parent) : QMainWindow(parent), model_
     updateCellLabels();
 }
 
+// TASK-0086: the members go before ~QWidget deletes the children, and model_ is a member - the children that hold it are deleted here,
+// while it and its device stand: the viewport's renderer waits for that device as it goes (at exit it read a device already destroyed).
+// Those that hold another child go before it: the project panel holds the preview runner, the inspector the viewport. The task queue
+// and the log hold no model and stay for ~QWidget (the log's sink takes the lines of the model's loaders until the model stops them).
+MainWindow::~MainWindow() {
+    delete projectDock_;    // the project panel: model_, the queue, the preview runner
+    delete inspectorDock_;  // the inspector: model_, the viewport
+    delete pages_;          // the start page (its thumbnails' worker), the work area with the viewport, the processing page
+    delete preview_;        // its pool's worker ends here
+    delete projectTasks_;
+}
+
 void MainWindow::buildMenus() {
     auto* file = menuBar()->addMenu(tr("&Файл"));
     file->addAction(tr("Открыть видео…"), QKeySequence::Open, this, &MainWindow::chooseVideo);
