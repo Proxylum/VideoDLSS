@@ -38,7 +38,9 @@ class MainWindow : public QMainWindow {
     Q_OBJECT
 public:
     explicit MainWindow(bool warp, QWidget* parent = nullptr);
+    ~MainWindow() override;  // the children that hold model_ go first (TASK-0086)
     void openPath(const QString& path);
+    AppModel& modelForTests() { return model_; }
 
 protected:
     void closeEvent(QCloseEvent*) override;
